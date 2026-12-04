@@ -12,6 +12,7 @@ from src.config import AppConfig
 from src.clients.gcs_client import GcsClient
 from src.constants import ALL_FINDINGS_PATH, RESULTS_BASE, STAGE_RESULTS_PATH, REPORT_SCHEMA_PATH
 from src.audit.staleness import stale_inputs
+from src.audit.report_references import centralize_findings, validate_report_references
 
 class ReportGenerator:
     """Assembles the final audit report from individual stage stubs."""
@@ -147,6 +148,8 @@ class ReportGenerator:
         if not self._validate_report_against_schema(report):
             logging.error("CRITICAL: Assembled report failed schema validation. Report will not be saved.")
             return
+        centralize_findings(report)
+        validate_report_references(report)
         logging.info("Final report passed structural and schema validation.")
 
         today = datetime.now()
@@ -269,6 +272,16 @@ class ReportGenerator:
             finding_list = self._ensure_list_path_exists(report, f"{target_path}.content", min_length=0)
             if finding_list:
                 self._write_finding_items(finding_list, texts)
+                structured = []
+                if isinstance(result.get("finding"), dict):
+                    structured.append(result["finding"])
+                structured.extend(f for f in result.get("findings") or [] if isinstance(f, dict))
+                for item, finding in zip((i for i in finding_list if i.get("type") == "finding"), structured):
+                    if finding.get("assessment"):
+                        if finding.get("category") == "OK":
+                            item["findingText"] = finding["assessment"]
+                        else:
+                            item["assessment"] = finding["assessment"]
 
         if "answers" in result:
             answers = result.get("answers", [])

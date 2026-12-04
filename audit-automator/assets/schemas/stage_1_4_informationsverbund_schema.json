@@ -24,6 +24,10 @@
           "description": {
             "description": "A detailed, evidence-based description of the finding. If category is 'OK', this should be a brief confirmation.",
             "type": "string"
+          },
+          "assessment": {
+            "type": "string",
+            "description": "Concise, natural German assessment of the section: positive results only where evidenced; distinguish proven deviations from insufficient evidence. Do not repeat detailed deficiencies or remedies; retain those with evidence in description exclusively for Chapter 7."
           }
         },
         "required": ["category", "description"]

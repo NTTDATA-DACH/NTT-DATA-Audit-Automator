@@ -23,6 +23,10 @@
         "description": {
           "type": "string",
           "description": "A clear, concise description of the finding, including evidence and document reference."
+        },
+        "assessment": {
+          "type": "string",
+          "description": "Concise, natural German assessment of the section: positive results only where evidenced; distinguish proven deviations from insufficient evidence. Do not repeat detailed deficiencies or remedies; retain those with evidence in description exclusively for Chapter 7."
         }
       },
       "required": ["category", "description"]

@@ -20,7 +20,6 @@ Deterministic first, the model on the residual:
     document review (A.0 to A.6); those the current audit did not find again are closed,
     since the documents have been reviewed in full.
 """
-import difflib
 import hashlib
 import json
 import logging
@@ -32,6 +31,10 @@ from google.cloud.exceptions import NotFound
 
 from src.assets_loader import load_asset_json
 from src.audit.report_generator import ReportGenerator
+from src.audit.report_references import (
+    ID_RE, canonical_id, centralize_findings, fallback_assessment, finding_entries,
+    reference_text, update_reference_text, validate_report_references,
+)
 from src.clients.ai_client import AiClient, current_stage
 from src.clients.gcs_client import GcsClient
 from src.config import AppConfig
@@ -66,8 +69,6 @@ _FINDING_TEXT_RE = re.compile(r"^\[(AG|AS|E|OK)(?:-\d+)?\]\s*(.*)$", re.DOTALL)
 # Old reports repeat the number inside the text ("AG-8.: ..."); it is no part of the content.
 _LEADING_ID_RE = re.compile(r"^(ag|as|e)-\d+\s*\.?\s*:?\s*")
 _NON_WORD_RE = re.compile(r"[^0-9a-zäöüß]+")
-# Near-identical texts (a hand edit of one copy) still count as the same finding.
-_CHAPTER_MATCH_RATIO = 0.9
 
 
 def normalize_text(text: Any) -> str:
@@ -472,7 +473,7 @@ class ReportFinalizer:
     # ------------------------------------------------------------------ chapter texts
     def _reference_chapters(self, report: Dict[str, Any], findings: List[Finding],
                             findings_by_key: Dict[str, Finding]) -> Tuple[List[Dict[str, Any]], List[str]]:
-        """Writes the final number into every Feststellung item outside chapter 7."""
+        """Resolve legacy findings and remap explicit references without retaining detail."""
         by_text: Dict[str, List[Finding]] = {}
         for f in findings:
             by_text.setdefault(normalize_text(f.description), []).append(f)
@@ -484,42 +485,67 @@ class ReportFinalizer:
             same_category = [f for f in exact if f.category == category]
             if same_category:
                 return same_category[0], "exakt"
-            if exact:
-                return exact[0], "exakt (andere Kategorie)"
-            # The auditor appended a remark to one copy: the shorter text opens the longer one.
-            for f in findings:
-                row_norm = normalize_text(f.description)
-                if len(row_norm) >= 40 and (norm.startswith(row_norm) or row_norm.startswith(norm)):
-                    return f, "enthalten"
-            best, best_ratio = None, 0.0
-            for f in findings:
-                ratio = difflib.SequenceMatcher(None, norm, normalize_text(f.description)).ratio()
-                if ratio > best_ratio:
-                    best, best_ratio = f, ratio
-            if best is not None and best_ratio >= _CHAPTER_MATCH_RATIO:
-                return best, f"aehnlich {best_ratio:.2f}"
             return None, ""
 
-        def walk(node: Any, path: str) -> None:
+        old_ids = {canonical_id(f.key): f for f in findings if ID_RE.fullmatch(f.key)}
+
+        def remap_text(text: str) -> str:
+            def replace_id(m):
+                value = m.group()
+                finding = old_ids.get(canonical_id(value))
+                if finding is None:
+                    raise ValueError(f"Report reference validation failed: missing ID {value}")
+                return self._final_id_of(findings_by_key, finding.key)
+            return ID_RE.sub(replace_id, text)
+
+        def walk(node: Any, path: str, content: list = None) -> None:
             if isinstance(node, dict):
                 if node.get("type") == "finding" and isinstance(node.get("findingText"), str):
+                    if "findingReferences" in node:
+                        # Validate text/metadata agreement before renumbering can hide an inconsistency.
+                        refs = node["findingReferences"]
+                        visible = ID_RE.findall(node["findingText"])
+                        if (not isinstance(refs, list) or any(not isinstance(ref, str) or not ID_RE.fullmatch(ref) for ref in refs)
+                                or len(refs) != len(set(refs)) or set(refs) != set(visible)):
+                            raise ValueError(f"Report reference validation failed: inconsistent targets at {path}")
+                        node["findingText"] = remap_text(node["findingText"])
+                        node["findingReferences"] = list(dict.fromkeys(remap_text(ref) for ref in refs))
+                        node["findingText"] = update_reference_text(node["findingText"], node["findingReferences"])
+                        references.append({"path": path, "final_ids": node["findingReferences"], "match": "id"})
+                        return
                     m = _FINDING_TEXT_RE.match(node["findingText"])
                     if m and m.group(1) != "OK" and m.group(2).strip():
                         category, text = m.group(1), m.group(2).strip()
                         finding, how = match(category, text)
+                        explicit = ID_RE.findall(node["findingText"].split("]", 1)[0])
+                        if explicit:
+                            target = old_ids.get(canonical_id(explicit[0]))
+                            if target is None or target.category != category or normalize_text(target.description) != normalize_text(text):
+                                raise ValueError(f"Report reference validation failed: incorrect target at {path}")
+                            finding = target
                         if finding is None:
                             unmatched.append(path)
-                            logging.warning(f"No chapter 7.2 row matches the Feststellung at {path}; its number stays open.")
+                            logging.error(f"No unambiguous chapter 7.2 row matches the Feststellung at {path}.")
                         else:
                             final_id = self._final_id_of(findings_by_key, finding.key)
-                            node["findingText"] = f"[{final_id}] {text}"
+                            assessment = node.pop("assessment", "") or fallback_assessment(content or [])
+                            node["findingReferences"] = [final_id]
+                            node["findingText"] = " ".join(filter(None, (assessment, reference_text([final_id]))))
                             references.append({"path": path, "finding": finding.key, "final_id": final_id, "match": how})
+                    elif not m or m.group(1) == "OK":
+                        node["findingText"] = remap_text(node["findingText"])
                     return
-                for k, v in node.items():
-                    walk(v, f"{path}.{k}")
+                for k, v in list(node.items()):
+                    if isinstance(v, str):
+                        node[k] = remap_text(v)
+                    else:
+                        walk(v, f"{path}.{k}", node.get("content", content))
             elif isinstance(node, list):
                 for i, v in enumerate(node):
-                    walk(v, f"{path}[{i}]")
+                    if isinstance(v, str):
+                        node[i] = remap_text(v)
+                    else:
+                        walk(v, f"{path}[{i}]", content)
 
         root = report["bsiAuditReport"]
         for chapter, content in root.items():
@@ -598,6 +624,7 @@ class ReportFinalizer:
     async def finalize(self, report: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Returns the finalized report (the input dict, modified) and the decision log."""
         findings = collect_findings(report)
+        finding_entries(report)
         findings_by_key = {f.key: f for f in findings}
         previous = sum(1 for f in findings if f.previous)
         logging.info(f"Chapter 7.2 holds {len(findings)} findings: {previous} from the previous audit, {len(findings) - previous} new.")
@@ -623,6 +650,10 @@ class ReportFinalizer:
         self._rebuild_tables(report, findings, findings_by_key)
         references, unmatched = self._reference_chapters(report, findings, findings_by_key)
         behebung_counts = self._fill_behebung_und_auflagen(report, findings, findings_by_key)
+        if unmatched:
+            raise ValueError("Report reference validation failed: unresolved findings at " + ", ".join(unmatched))
+        centralize_findings(report)
+        validate_report_references(report)
         logging.info(
             f"5.3/5.4: {behebung_counts['behebung_questions']} question(s) answered, "
             f"{behebung_counts['previous_open_deviations']} previous deviation(s) and "
@@ -695,6 +726,7 @@ class ReportFinalizer:
 
         if not ReportGenerator._validate_report_against_schema(report):
             raise ValueError("The finalized report failed schema validation; nothing was written (see the log above).")
+        validate_report_references(report)
         await self.gcs_client.write_json_async(report, output_path)
         logging.info(f"Final report saved to {output_path}")
         return output_path
