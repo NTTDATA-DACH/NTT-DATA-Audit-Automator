@@ -473,18 +473,44 @@ class Chapter5Runner:
                 matched += 1
                 bewertung = self._aggregate_bewertung(entries)
                 doku = self._customer_documentation_for(entries)
+                auditfeststellungen = []
+                open_entries = [
+                    entry for entry in entries
+                    if normalize_status(entry.get("umsetzungsstatus")) not in (STATUS_JA, STATUS_ENTBEHRLICH)
+                ]
+                dispensable_entries = [
+                    entry for entry in entries
+                    if normalize_status(entry.get("umsetzungsstatus")) == STATUS_ENTBEHRLICH
+                ]
+                if open_entries:
+                    auditfeststellungen.append(
+                        f"Die zusätzliche Maßnahme ist im IT-Grundschutz-Check nicht als umgesetzt gekennzeichnet: "
+                        f"{self._measure_label(measure, open_entries)}."
+                    )
+                if dispensable_entries:
+                    auditfeststellungen.append(
+                        f"Die zusätzliche Maßnahme ist im IT-Grundschutz-Check als 'entbehrlich' gekennzeichnet, "
+                        f"obwohl die Risikoanalyse sie festlegt: {self._measure_label(measure, dispensable_entries)}."
+                    )
+                auditfeststellung = " ".join(auditfeststellungen)
             else:
                 bewertung = ""
                 doku = "Keine Angabe zu dieser Maßnahme im Grundschutz-Check (A.4) gefunden."
                 if measure.get("fundstelle"):
                     doku = f"In der Risikoanalyse als Maßnahme enthalten ({measure['fundstelle']}). {doku}"
+                    auditfeststellung = (
+                        f"Die zusätzliche Maßnahme aus der Risikoanalyse ist im IT-Grundschutz-Check nicht auffindbar: "
+                        f"{self._measure_label(measure)}."
+                    )
+                else:
+                    auditfeststellung = ""
             massnahmen_pruefungen_list.append({
                 "massnahme": row.get("Maßnahme", "N/A"),
                 "zielobjekt": row.get("Zielobjekt", "N/A"),
                 "bewertung": bewertung,
                 "dokuAntragsteller": doku,
                 "pruefmethode": { "D": False, "I": False, "C": False, "S": False, "A": False, "B": False },
-                "auditfeststellung": "",
+                "auditfeststellung": auditfeststellung,
                 "abweichungen": ""
             })
 
@@ -664,6 +690,18 @@ class Chapter5Runner:
 
         return {name: {"answers": answers, **finding_payload(findings, "Alle Prüfungen zu den zusätzlichen Maßnahmen der Risikoanalyse waren erfolgreich.")}}
 
+    @staticmethod
+    def _risikoanalyse_votum(zusammenfassung: Dict[str, Any]) -> str:
+        findings = zusammenfassung.get("findings") or []
+        if not findings and isinstance(zusammenfassung.get("finding"), dict):
+            finding = zusammenfassung["finding"]
+            if finding.get("category") != "OK":
+                findings = [finding]
+        descriptions = [finding.get("description", "").strip() for finding in findings if finding.get("description")]
+        if descriptions:
+            return "Bei der Prüfung der Risikoanalyse wurden folgende Abweichungen festgestellt: " + " ".join(descriptions)
+        return "Bei der Prüfung der Risikoanalyse wurden keine Abweichungen festgestellt."
+
     async def run(self, force_overwrite: bool = False) -> dict:
         """
         Executes the generation logic for Chapter 5.
@@ -686,6 +724,9 @@ class Chapter5Runner:
         risiko_result = self._generate_risikoanalyse_checklist(chapter_4_data, extracted_check_data_map, massnahmen or [])
         zusammenfassung = await self._generate_risikoanalyse_zusammenfassung(chapter_4_data, extracted_check_data_map, massnahmen)
         risiko_result["risikoanalyseA5"].update(zusammenfassung)
+        risiko_result["risikoanalyseA5"]["ergebnisDerRisikoanalyse"] = {
+            "votum": self._risikoanalyse_votum(zusammenfassung["zusammenfassungDerRisikoanalyse"])
+        }
 
         final_result = {**checklist_result, **risiko_result}
         

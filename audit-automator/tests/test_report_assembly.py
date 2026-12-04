@@ -147,12 +147,15 @@ def test_chapter_5_writes_the_risikoanalyse_answers_and_findings():
             "answers": [True, None, False, True],
             "findings": [{"category": "AG", "description": "RA.1.A2 ist nur teilweise umgesetzt."}],
         },
+        "ergebnisDerRisikoanalyse": {"votum": "Bei der Prüfung wurden Abweichungen festgestellt."},
     }})
     section = report["bsiAuditReport"]["vorOrtAudit"]["risikoanalyseA5"]
     content = section["zusammenfassungDerRisikoanalyse"]["content"]
     assert [item["answer"] for item in content if item["type"] == "question"] == [True, None, False, True]
     assert [item["findingText"] for item in content if item["type"] == "finding"] == ["[AG] RA.1.A2 ist nur teilweise umgesetzt."]
     assert section["einzelergebnisseDerRisikoanalyse"]["massnahmenPruefungen"][0]["bewertung"] == "Umgesetzt"
+    votum = section["ergebnisDerRisikoanalyse"]["content"][0]
+    assert votum["label"] == "Votum Risikoanalyse:" and votum["text"] == "Bei der Prüfung wurden Abweichungen festgestellt."
     assert schema_validate(report) is True
 
 
