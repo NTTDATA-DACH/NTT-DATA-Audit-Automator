@@ -306,7 +306,10 @@ def test_a_quoted_requirement_id_wins_and_the_zielobjekt_breaks_ties(catalog):
     # Row 1: ID quoted, Zielobjekt named by its name; row 2: title match narrowed by Kürzel;
     # row 3: the Zielobjekt resolves neither, so the one requirement is shown on both objects.
     assert [r["bewertung"] for r in rows] == ["Umgesetzt", "Nicht umgesetzt", "Teilweise umgesetzt"]
-    assert "für 2 Zielobjekte" in rows[2]["dokuAntragsteller"]
+    assert rows[2]["dokuAntragsteller"] == (
+        "Umsetzungsstatus: Ja\n\nx\n\n"
+        "Umsetzungsstatus: Nein\n\nx"
+    )
 
 
 # ---------------------------------------------------------------- Verbund-level Risikoanalyse
