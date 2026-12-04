@@ -146,7 +146,11 @@ class Chapter5Runner:
         return kuerzel
 
     @staticmethod
-    def _customer_documentation(extracted_details: Dict[str, Any], status: Optional[str]) -> str:
+    def _customer_documentation(
+        extracted_details: Dict[str, Any],
+        status: Optional[str],
+        max_length: Optional[int] = None,
+    ) -> str:
         """The A.4 entry as the auditor reads it: the Umsetzungsstatus as stated, then the
         Umsetzungserläuterung. 'Bewertung der Anforderung' is the auditor's own verdict, so
         the customer's status has to be visible here, not only mapped into that field."""
@@ -154,7 +158,10 @@ class Chapter5Runner:
             return Chapter5Runner.NO_CHECK_ENTRY
         status_text = status or str(extracted_details.get("umsetzungsstatus") or "").strip() or "nicht angegeben"
         explanation = str(extracted_details.get("umsetzungserlaeuterung") or "").strip() or "(keine Umsetzungserläuterung im A.4)"
-        return f"Umsetzungsstatus: {status_text}\n\n{explanation}"
+        prefix = f"Umsetzungsstatus: {status_text}\n\n"
+        if max_length is not None:
+            explanation = explanation[:max(0, max_length - len(prefix))]
+        return f"{prefix}{explanation}"
 
     def _generate_control_checklist(self, chapter_4_data: Dict[str, Any], extracted_data_map: Dict[Tuple[str, str], Dict[str, Any]]) -> Dict[str, Any]:
         """
@@ -430,20 +437,15 @@ class Chapter5Runner:
         return BEWERTUNG_BY_STATUS[STATUS_TEILWEISE]
 
     def _customer_documentation_for(self, entries: List[Dict[str, Any]]) -> str:
-        """The A.4 side of a measure for the checklist: one entry as in 5.5.2, several entries as
-        one block per Zielobjekt, so the auditor sees where the measure is open."""
-        if len(entries) == 1:
-            entry = entries[0]
-            return (
-                f"Anforderung {entry.get('id')} im Grundschutz-Check (Zielobjekt {entry.get('zielobjekt_kuerzel') or 'unbekannt'}): "
-                f"{entry.get('titel') or ''}\n{self._customer_documentation(entry, normalize_status(entry.get('umsetzungsstatus')))}"
+        """Render A.4 entries like 5.5.2, limiting each entry to 300 characters."""
+        return "\n\n".join(
+            self._customer_documentation(
+                entry,
+                normalize_status(entry.get("umsetzungsstatus")),
+                max_length=300,
             )
-        lines = [f"Anforderung {entries[0].get('id')} im Grundschutz-Check für {len(entries)} Zielobjekte: {entries[0].get('titel') or ''}"]
-        for entry in entries:
-            explanation = str(entry.get("umsetzungserlaeuterung") or "").strip() or "(keine Umsetzungserläuterung im A.4)"
-            name = f" ({entry.get('zielobjekt_name')})" if entry.get("zielobjekt_name") and entry.get("zielobjekt_name") != entry.get("zielobjekt_kuerzel") else ""
-            lines.append(f"- {entry.get('zielobjekt_kuerzel') or 'Zielobjekt unbekannt'}{name}: {self._status_of(entry)}. {explanation}")
-        return "\n".join(lines)
+            for entry in entries
+        )
 
     def _generate_risikoanalyse_checklist(
         self,

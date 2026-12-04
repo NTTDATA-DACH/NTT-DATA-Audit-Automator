@@ -268,13 +268,26 @@ def test_planned_measure_rows_carry_the_a4_status(catalog):
 
     assert [r["bewertung"] for r in rows] == ["Teilweise umgesetzt", "Nicht umgesetzt", "", ""]
     assert rows[0]["dokuAntragsteller"] == (
-        "Anforderung SYS.1.1.A30 im Grundschutz-Check (Zielobjekt SVR-01): Einsatz von Verschlüsselung\n"
         "Umsetzungsstatus: teilweise\n\nNur Backups verschlüsselt."
     )
     assert rows[0]["massnahme"] == "Verschlüsselung der Datenbank"   # the plan's wording is kept
     assert rows[2]["dokuAntragsteller"].startswith("In der Risikoanalyse als Maßnahme enthalten (Kap. 6.2).")
     assert "Keine Angabe" in rows[3]["dokuAntragsteller"]
     assert all(r["abweichungen"] == "" and r["auditfeststellung"] == "" for r in rows)
+
+
+def test_a4_documentation_matches_552_and_is_limited_to_300_characters(catalog):
+    runner = _runner(catalog)
+    extracted = dict([
+        _entry("RA.1.A3", "APP-02", "Nein", titel="Härtung", erlaeuterung="x" * 500),
+    ])
+
+    _, rows = _run(runner, _chapter_4(("Härtung der Applikation", "APP-02")), extracted)
+
+    documentation = rows[0]["dokuAntragsteller"]
+    assert len(documentation) == 300
+    assert documentation.startswith("Umsetzungsstatus: Nein\n\n")
+    assert documentation[len("Umsetzungsstatus: Nein\n\n"):] == "x" * (300 - len("Umsetzungsstatus: Nein\n\n"))
 
 
 def test_a_quoted_requirement_id_wins_and_the_zielobjekt_breaks_ties(catalog):
@@ -293,7 +306,10 @@ def test_a_quoted_requirement_id_wins_and_the_zielobjekt_breaks_ties(catalog):
     # Row 1: ID quoted, Zielobjekt named by its name; row 2: title match narrowed by Kürzel;
     # row 3: the Zielobjekt resolves neither, so the one requirement is shown on both objects.
     assert [r["bewertung"] for r in rows] == ["Umgesetzt", "Nicht umgesetzt", "Teilweise umgesetzt"]
-    assert "für 2 Zielobjekte" in rows[2]["dokuAntragsteller"]
+    assert rows[2]["dokuAntragsteller"] == (
+        "Umsetzungsstatus: Ja\n\nx\n\n"
+        "Umsetzungsstatus: Nein\n\nx"
+    )
 
 
 # ---------------------------------------------------------------- Verbund-level Risikoanalyse
@@ -320,9 +336,11 @@ def test_a_measure_for_the_whole_verbund_is_checked_on_every_zielobjekt_that_car
     assert len(q4) == 1 and "SVR-02" in q4[0]["prompt"] and "SVR-01" not in q4[0]["prompt"]
     # 5.6.2 shows one block per Zielobjekt and the aggregated verdict.
     assert rows[0]["bewertung"] == "Teilweise umgesetzt"
-    assert rows[0]["dokuAntragsteller"].startswith("Anforderung SYS.1.1.A30 im Grundschutz-Check für 3 Zielobjekte: Einsatz von Verschlüsselung\n")
-    assert "- SVR-02: teilweise. Nur Backups." in rows[0]["dokuAntragsteller"]
-    assert "- SVR-01: Ja." in rows[0]["dokuAntragsteller"]
+    assert rows[0]["dokuAntragsteller"] == (
+        "Umsetzungsstatus: Ja\n\nx\n\n"
+        "Umsetzungsstatus: teilweise\n\nNur Backups.\n\n"
+        "Umsetzungsstatus: Ja\n\nx"
+    )
 
 
 def test_a_measure_implemented_on_every_zielobjekt_is_fine(catalog):
