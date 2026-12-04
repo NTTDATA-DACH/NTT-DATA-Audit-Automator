@@ -81,7 +81,7 @@ NEW_E_SCOPE = "Die Abgrenzung des Informationsverbundes weist redaktionelle Schw
 
 
 def _report():
-    """Template + findings: two previous AG, four new AG, one previous E, one new E (E-1 colliding with E-01)."""
+    """Template + findings: two previous AG, four new AG, one previous E, one new E."""
     report = _template()
     tables = report["bsiAuditReport"]["anhang"]["abweichungenUndEmpfehlungen"]
     tables["geringfuegigeAbweichungen"]["table"]["rows"] = [
@@ -95,7 +95,7 @@ def _report():
     tables["schwerwiegendeAbweichungen"]["table"]["rows"] = []
     tables["empfehlungen"]["table"]["rows"] = [
         _row("E-01", "Stellvertreterregelung im Organigramm festschreiben.", PREV, category="E"),
-        _row("E-1", NEW_E_SCOPE, "1", category="E"),
+        _row("E-9", NEW_E_SCOPE, "1", category="E"),
     ]
     dp = report["bsiAuditReport"]["dokumentenpruefung"]
     dp["modellierungDesInformationsverbundesA3"]["content"][1]["findingText"] = f"[AG] {NEW_MODELLIERUNG}"
@@ -140,7 +140,7 @@ def test_collect_findings_marks_previous_and_category_by_table():
     findings = collect_findings(_report())
     by_key = {f.key: f for f in findings}
     assert by_key["AG-100"].previous and by_key["AG-190"].previous is False
-    assert by_key["E-1"].category == "E" and by_key["E-01"].number == 1 and by_key["E-1"].number == 1
+    assert by_key["E-9"].category == "E" and by_key["E-01"].number == 1 and by_key["E-9"].number == 9
 
 
 def test_output_and_log_paths_are_idempotent():
@@ -163,44 +163,45 @@ def test_identical_text_is_folded_without_the_model_and_new_findings_are_renumbe
     assert log["counts"]["new_dropped"] == 1 and log["counts"]["renumbered"] == 4
 
 
-def test_colliding_new_e_number_gets_a_fresh_number_and_previous_ids_stay_as_written():
+def test_new_e_number_gets_a_fresh_number_and_previous_ids_stay_as_written():
     out, log, _, _ = _finalize(_report(), NO_GROUPS)
     e = _rows(out, "empfehlungen")
     assert [r["Nummer"] for r in e] == ["E-01", "E-02"]
     assert e[1]["Beschreibung der Empfehlung"] == NEW_E_SCOPE
-    assert log["renumbering"]["E-1"] == "E-02"
+    assert log["renumbering"]["E-9"] == "E-02"
 
 
 def test_chapter_items_get_the_final_number_and_ok_items_stay():
     out, log, _, _ = _finalize(_report(), NO_GROUPS)
     dp = out["bsiAuditReport"]["dokumentenpruefung"]
-    assert dp["modellierungDesInformationsverbundesA3"]["content"][1]["findingText"] == f"[AG-101] {NEW_MODELLIERUNG}"
-    assert dp["strukturanalyseA1"]["stichprobenDokuStrukturanalyse"]["content"][1]["findingText"] == f"[AG-102] {NEW_NETZPLAN}"
-    assert dp["realisierungsplanA6"]["content"][3]["findingText"] == f"[AG-103] {NEW_TERMINE}"
+    for section, value, description in [
+        (dp["modellierungDesInformationsverbundesA3"]["content"][1], "AG-101", NEW_MODELLIERUNG),
+        (dp["strukturanalyseA1"]["stichprobenDokuStrukturanalyse"]["content"][1], "AG-102", NEW_NETZPLAN),
+        (dp["realisierungsplanA6"]["content"][3], "AG-103", NEW_TERMINE),
+    ]:
+        assert section["findingReferences"] == [value]
+        assert value in section["findingText"]
+        assert description not in section["findingText"]
     assert dp["strukturanalyseA1"]["listeDerDienstleister"]["content"][1]["findingText"] == "[OK] Nichts zu bemängeln."
     assert log["counts"]["chapter_references"] == 3 and log["counts"]["chapter_unmatched"] == 0
 
 
-def test_lightly_edited_chapter_text_still_matches_its_row():
+def test_lightly_edited_legacy_detail_requires_manual_reference_resolution():
     report = _report()
     dp = report["bsiAuditReport"]["dokumentenpruefung"]
     dp["realisierungsplanA6"]["content"][3]["findingText"] = f"[AG] {NEW_TERMINE} Siehe Kapitel 3.8."
-    out, log, _, _ = _finalize(report, NO_GROUPS)
-    text = out["bsiAuditReport"]["dokumentenpruefung"]["realisierungsplanA6"]["content"][3]["findingText"]
-    assert text.startswith("[AG-103] ")
-    assert any(r["match"] == "enthalten" for r in log["chapter_references"])
+    with pytest.raises(ValueError, match="unresolved findings"):
+        _finalize(report, NO_GROUPS)
 
 
-def test_chapter_text_with_a_changed_word_still_matches_by_similarity():
+def test_changed_legacy_detail_is_not_matched_by_similarity():
     report = _report()
     dp = report["bsiAuditReport"]["dokumentenpruefung"]
     dp["modellierungDesInformationsverbundesA3"]["content"][1]["findingText"] = (
         f"[AG] {NEW_MODELLIERUNG.replace('erhebliche', 'deutliche')}"
     )
-    out, log, _, _ = _finalize(report, NO_GROUPS)
-    text = out["bsiAuditReport"]["dokumentenpruefung"]["modellierungDesInformationsverbundesA3"]["content"][1]["findingText"]
-    assert text.startswith("[AG-101] ")
-    assert any(r["match"].startswith("aehnlich") for r in log["chapter_references"])
+    with pytest.raises(ValueError, match="unresolved findings"):
+        _finalize(report, NO_GROUPS)
 
 
 # ----------------------------------------------------------------------------- model groups
@@ -214,7 +215,7 @@ def test_new_finding_contained_in_previous_one_is_dropped_and_its_chapter_points
     assert NEW_NETZPLAN not in {r["Beschreibung der Abweichung"] for r in ag.values()}
     assert ag["AG-85"]["Status"] == "Offen (erneut festgestellt, Kapitel 3)"
     text = out["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]["stichprobenDokuStrukturanalyse"]["content"][1]["findingText"]
-    assert text == f"[AG-85] {NEW_NETZPLAN}"
+    assert "AG-85" in text and NEW_NETZPLAN not in text
     # The numbers of the remaining new findings close the gap.
     assert sorted(ag) == ["AG-100", "AG-101", "AG-102", "AG-85"]
 
@@ -231,7 +232,7 @@ def test_previous_finding_superseded_by_a_more_comprehensive_new_one_is_closed_w
     assert ag["AG-100"]["Status"] == "Geschlossen, siehe AG-101"
     assert ag["AG-100"]["Beschreibung der Abweichung"] == OLD_MODELLIERUNG
     text = out["bsiAuditReport"]["dokumentenpruefung"]["modellierungDesInformationsverbundesA3"]["content"][1]["findingText"]
-    assert text == f"[AG-101] {NEW_MODELLIERUNG}"
+    assert "AG-101" in text and NEW_MODELLIERUNG not in text
     assert log["counts"]["previous_closed"] == 1
 
 
@@ -313,11 +314,11 @@ def test_previous_finding_superseded_by_a_new_one_keeps_its_reference_status():
 
 
 def test_new_findings_are_never_closed_as_not_refound():
-    response = {"gruppen": [], "dokumentenpruefung_ids": ["AG-190", "E-1"]}
+    response = {"gruppen": [], "dokumentenpruefung_ids": ["AG-190", "E-9"]}
     out, log, _, _ = _finalize(_report(), response)
     statuses = {r["Status"] for r in _rows(out, "geringfuegigeAbweichungen") + _rows(out, "empfehlungen")}
     assert "Geschlossen (Dokumentenprüfung: nicht erneut festgestellt)" not in statuses
-    assert log["document_review_ids_ignored"] == ["AG-190", "E-1"]
+    assert log["document_review_ids_ignored"] == ["AG-190", "E-9"]
 
 
 # ----------------------------------------------------------------------------- invariants
@@ -360,6 +361,81 @@ def test_run_picks_the_newest_report_and_writes_final_and_log():
     assert log["input"] == "output/results/report_261019.json"
 
 
+@pytest.mark.parametrize("mutation", ["missing", "duplicate", "wrong_target", "duplicate_detail"])
+def test_invalid_references_prevent_final_output(mutation):
+    report = _report()
+    content = report["bsiAuditReport"]["gesamtvotum"]
+    if mutation == "missing":
+        content["content"] = [{"type": "prose", "text": "Siehe AG-999."}]
+    elif mutation == "duplicate":
+        _rows(report, "empfehlungen")[1]["Nummer"] = "E-1"
+    elif mutation == "wrong_target":
+        report["bsiAuditReport"]["dokumentenpruefung"]["modellierungDesInformationsverbundesA3"]["content"][1]["findingText"] = f"[AG-191] {NEW_MODELLIERUNG}"
+    else:
+        content["content"] = [{"type": "prose", "text": NEW_MODELLIERUNG.replace(" ", "  ").upper()}]
+    path = "output/results/report_261019.json"
+    gcs = _FakeGcs({path: json.dumps(report)})
+    finalizer = ReportFinalizer(_Config(), gcs, _FakeAi(NO_GROUPS))
+    if mutation == "duplicate_detail":
+        # Canonical copies in summary prose are replaced deterministically with references.
+        asyncio.run(finalizer.run(path))
+        saved = json.loads(gcs.stored[finalizer.output_path_for(path)])
+        assert "AG-101" in saved["bsiAuditReport"]["gesamtvotum"]["content"][0]["text"]
+    else:
+        with pytest.raises(ValueError, match="reference validation failed"):
+            asyncio.run(finalizer.run(path))
+        assert finalizer.output_path_for(path) not in gcs.stored
+
+
+def test_explicit_references_in_every_chapter_follow_renumbering_and_folding():
+    report = _report()
+    report["bsiAuditReport"]["gesamtvotum"]["content"] = [{"type": "prose", "text": "Siehe AG-191 und E-9."}]
+    item = report["bsiAuditReport"]["dokumentenpruefung"]["realisierungsplanA6"]["content"][3]
+    item["findingText"] = "Der Plan ist geprüft. Abweichungen: siehe Kapitel 7.2 (AG-193)."
+    item["findingReferences"] = ["AG-193"]
+    out, _, _, _ = _finalize(report, NO_GROUPS)
+    assert out["bsiAuditReport"]["gesamtvotum"]["content"][0]["text"] == "Siehe AG-102 und E-02."
+    assert item["findingReferences"] == ["AG-103"]
+    assert "Plan ist geprüft" in item["findingText"]
+    assert "AG-193" not in item["findingText"]
+
+
+def test_plain_text_finding_ids_are_remapped():
+    report = _report()
+    report["bsiAuditReport"]["vorOrtAudit"]["behebungAbweichungen"]["content"].append(
+        {"type": "finding", "findingText": "Siehe AG-190."}
+    )
+    out, _, _, _ = _finalize(report, NO_GROUPS)
+    assert out["bsiAuditReport"]["vorOrtAudit"]["behebungAbweichungen"]["content"][-1]["findingText"] == "Siehe AG-101."
+
+
+def test_regrading_updates_reference_wording_without_losing_assessment():
+    report = _report()
+    item = report["bsiAuditReport"]["dokumentenpruefung"]["modellierungDesInformationsverbundesA3"]["content"][1]
+    item["findingText"] = "Die Nachweise sind geprüft. Abweichungen: siehe Kapitel 7.2 (AG-190)."
+    item["findingReferences"] = ["AG-190"]
+    response = {"gruppen": [{"ids": ["AG-100", "E-9"], "behalten": "E-9",
+                            "konfidenz": 0.95, "begruendung": "Neubewertung."}]}
+    # The previous AG now points to a current recommendation.
+    item["findingText"] = item["findingText"].replace("AG-190", "AG-100")
+    item["findingReferences"] = ["AG-100"]
+    _finalize(report, response)
+    assert "Die Nachweise sind geprüft." in item["findingText"]
+    assert "Empfehlungen: siehe Kapitel 7.2 (E-02)." in item["findingText"]
+    assert "Abweichungen:" not in item["findingText"]
+
+
+def test_chapter_seven_embedded_references_follow_final_numbers():
+    report = _report()
+    rows = _rows(report, "empfehlungen")
+    rows[1]["Beschreibung der Empfehlung"] = f"E-9.: {NEW_E_SCOPE} Ergänzend siehe AG-190."
+    rows[1]["Status"] = "Offen, siehe AG-192"
+    out, _, _, _ = _finalize(report, NO_GROUPS)
+    row = _rows(out, "empfehlungen")[1]
+    assert row["Beschreibung der Empfehlung"] == f"{NEW_E_SCOPE} Ergänzend siehe AG-101."
+    assert row["Status"] == "Offen, siehe AG-103"
+
+
 def test_run_without_a_report_fails_with_a_clear_message():
     finalizer = ReportFinalizer(_Config(), _FakeGcs(), _FakeAi(NO_GROUPS))
     with pytest.raises(FileNotFoundError, match="generate-report"):
@@ -369,7 +445,7 @@ def test_run_without_a_report_fails_with_a_clear_message():
 def test_prompt_carries_every_finding_and_its_origin():
     out, _, _, ai = _finalize(_report(), NO_GROUPS)
     assert "vorheriges Audit" in ai.last_prompt and "aktuelles Audit" in ai.last_prompt
-    for key in ("AG-100", "AG-85", "AG-190", "E-01", "E-1"):
+    for key in ("AG-100", "AG-85", "AG-190", "E-01", "E-9"):
         assert f'"id": "{key}"' in ai.last_prompt
 
 
@@ -388,7 +464,7 @@ def _model_decision(log):
 
 
 def test_mixed_categories_within_the_current_audit_are_left_for_manual_review():
-    response = {"gruppen": [{"ids": ["AG-191", "E-1"], "behalten": "AG-191", "konfidenz": 0.95, "begruendung": "Beides A.1."}]}
+    response = {"gruppen": [{"ids": ["AG-191", "E-9"], "behalten": "AG-191", "konfidenz": 0.95, "begruendung": "Beides A.1."}]}
     out, log, _, _ = _finalize(_report(), response)
     assert _model_decision(log)["status"].startswith("manuell pruefen: Kategorien gemischt (AG, E)")
     assert NEW_E_SCOPE in {r["Beschreibung der Empfehlung"] for r in _rows(out, "empfehlungen")}
@@ -398,7 +474,7 @@ def test_mixed_categories_within_the_current_audit_are_left_for_manual_review():
 
 def test_regrading_keeps_the_current_finding_and_closes_the_previous_one():
     # Yesterday's AG-85 is only a recommendation today: the current E survives, the old AG closes.
-    response = {"gruppen": [{"ids": ["AG-85", "E-1"], "behalten": "E-1", "konfidenz": 0.95, "begruendung": "Neubewertung AG -> E."}]}
+    response = {"gruppen": [{"ids": ["AG-85", "E-9"], "behalten": "E-9", "konfidenz": 0.95, "begruendung": "Neubewertung AG -> E."}]}
     out, log, _, _ = _finalize(_report(), response)
     assert _model_decision(log)["status"] == "angewendet (Neubewertung AG -> E)"
     ag = {r["Nummer"]: r for r in _rows(out, "geringfuegigeAbweichungen")}
@@ -409,7 +485,7 @@ def test_regrading_keeps_the_current_finding_and_closes_the_previous_one():
 
 
 def test_regrading_that_keeps_the_previous_finding_is_left_for_manual_review():
-    response = {"gruppen": [{"ids": ["AG-85", "E-1"], "behalten": "AG-85", "konfidenz": 0.95, "begruendung": "x"}]}
+    response = {"gruppen": [{"ids": ["AG-85", "E-9"], "behalten": "AG-85", "konfidenz": 0.95, "begruendung": "x"}]}
     out, log, _, _ = _finalize(_report(), response)
     assert _model_decision(log)["status"].startswith("manuell pruefen: Neubewertung (AG -> E)")
     ag = {r["Nummer"]: r for r in _rows(out, "geringfuegigeAbweichungen")}
@@ -435,21 +511,21 @@ def test_group_with_too_many_new_findings_is_left_for_manual_review():
 def test_identical_text_in_an_ag_and_an_e_of_the_same_audit_is_not_folded_silently():
     # The old rule kept the lower number, so two AGs would have vanished into an E.
     report = _report()
-    _rows(report, "empfehlungen").append(_row("E-2", NEW_TERMINE, "3", category="E"))  # same text as AG-192/AG-193
+    _rows(report, "empfehlungen").append(_row("E-10", NEW_TERMINE, "3", category="E"))  # same text as AG-192/AG-193
     out, log, _, _ = _finalize(report, NO_GROUPS)
     [decision] = [d for d in log["decisions"] if d["quelle"] == "deterministisch"]
     assert decision["status"].startswith("manuell pruefen: Kategorien gemischt (AG, E)")
-    assert set(decision["ids"]) == {"AG-192", "AG-193", "E-2"}
+    assert set(decision["ids"]) == {"AG-192", "AG-193", "E-10"}
     assert NEW_TERMINE in {r["Beschreibung der Empfehlung"] for r in _rows(out, "empfehlungen")}
     assert sum(1 for r in _rows(out, "geringfuegigeAbweichungen") if r["Beschreibung der Abweichung"] == NEW_TERMINE) == 2
 
 
 def test_identical_text_with_a_changed_category_across_audits_keeps_the_current_grading():
     report = _report()
-    _rows(report, "empfehlungen").append(_row("E-2", OLD_NETZPLAN, "3", category="E"))  # yesterday's AG-85, now an E
+    _rows(report, "empfehlungen").append(_row("E-10", OLD_NETZPLAN, "3", category="E"))  # yesterday's AG-85, now an E
     out, log, _, _ = _finalize(report, NO_GROUPS)
     [decision] = [d for d in log["decisions"] if d["quelle"] == "deterministisch" and "AG-85" in d["ids"]]
-    assert decision["behalten"] == "E-2" and decision["status"] == "angewendet (Neubewertung AG -> E)"
+    assert decision["behalten"] == "E-10" and decision["status"] == "angewendet (Neubewertung AG -> E)"
     ag = {r["Nummer"]: r for r in _rows(out, "geringfuegigeAbweichungen")}
     assert ag["AG-85"]["Status"] == "Geschlossen, siehe E-03"
 

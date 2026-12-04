@@ -185,3 +185,45 @@ def test_empty_auflagen_extraction_answers_no():
     _generator("Zertifizierungsaudit")._populate_from_scan_report(report, scan)
     section = report["bsiAuditReport"]["vorOrtAudit"]["einhaltungAuflagen"]
     assert [i["answer"] for i in section["content"] if i.get("type") == "question"] == [False]
+
+
+@pytest.mark.parametrize("audit_type", ["Zertifizierungsaudit", "1. Überwachungsaudit", "2. Überwachungsaudit"])
+@pytest.mark.parametrize("has_target", [True, False])
+def test_assembly_validates_references_before_writing(audit_type, has_target):
+    import asyncio
+    from src.constants import STAGE_RESULTS_PATH
+
+    class Gcs:
+        written = []
+
+        async def read_json_async(self, path):
+            if path == STAGE_RESULTS_PATH.format(stage_name="Chapter-3"):
+                return {"detailsZumItGrundschutzCheck": {
+                    "answers": [True, True, False, True, None],
+                    "finding": {"category": "AG", "description": "Die Prüfung enthält veraltete Datumsangaben.",
+                                "assessment": "Die Umsetzungsstände sind nachvollziehbar dokumentiert."},
+                }}
+            return {}
+
+        def read_json(self, path):
+            return ([{"id": "AG-01", "category": "AG", "description": "Die Prüfung enthält veraltete Datumsangaben.",
+                      "source_chapter": "3"}] if has_target else [])
+
+        async def write_json_async(self, data, path):
+            self.written.append(data)
+
+    gcs = Gcs()
+    gcs.written = []
+    generator = _generator(audit_type)
+    generator.gcs_client = gcs
+    if has_target:
+        asyncio.run(generator.assemble_report())
+        assert len(gcs.written) == 1
+        item = next(i for i in _details_361(gcs.written[0]) if i["type"] == "finding")
+        assert "Umsetzungsstände sind nachvollziehbar" in item["findingText"]
+        assert "veraltete Datumsangaben" not in item["findingText"]
+        assert item["findingReferences"] == ["AG-01"]
+    else:
+        with pytest.raises(ValueError, match="reference validation failed"):
+            asyncio.run(generator.assemble_report())
+        assert not gcs.written

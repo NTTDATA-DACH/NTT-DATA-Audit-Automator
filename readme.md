@@ -48,6 +48,23 @@ Confirm with `y` (or pass `-y`), then proceed to the Standard Workflow below. Th
 
 ## Local Development & Smoke Testing
 
+### Findings and Chapter 7 references
+
+For certification and both surveillance audit types, chapter findings contain short,
+evidence-based assessments and `findingReferences` IDs; detailed deviations and
+recommendations are stored only in Chapter 7.2. Positive results are acknowledged
+only where supported, and incomplete evidence is identified separately from deviations.
+Assembly and finalization deterministically validate ID uniqueness, category/table
+consistency, reference existence, agreement between visible and structured references,
+and repeated Chapter 7 descriptions outside that chapter. Validation errors prevent
+report output. Summary references are updated along with chapter findings when IDs change.
+
+Older stage results remain supported. Legacy chapter findings are matched by category
+and normalized description, not by similarity. If an edited legacy description no longer
+matches, resolve it manually against Chapter 7 before finalizing. When editing a numbered
+assessment, keep its visible IDs and `findingReferences` consistent; the editor's category
+switch updates both.
+
 For development you can drive the pipeline locally as a Python module against a real
 GCP project, without deploying the Cloud Run job. The pipeline still reads/writes GCS
 and calls Vertex AI + Document AI, so you need credentials and a bucket.

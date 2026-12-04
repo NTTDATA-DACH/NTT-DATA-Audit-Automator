@@ -20,6 +20,10 @@
           "description": {
             "type": "string",
             "description": "A detailed description of the finding related to the scope definition."
+          },
+          "assessment": {
+            "type": "string",
+            "description": "Concise, natural German assessment of the section: positive results only where evidenced; distinguish proven deviations from insufficient evidence. Do not repeat detailed deficiencies or remedies; retain those with evidence in description exclusively for Chapter 7."
           }
         },
         "required": ["category", "description"]

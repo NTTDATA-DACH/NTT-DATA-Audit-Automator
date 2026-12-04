@@ -633,7 +633,8 @@
                         const note = finalizerNoteForChapterItem(itemPath);
                         if (note) itemDiv.appendChild(note);
                         const numbered = String(item.findingText || '').match(/^\[((?:AS|AG|E)-\d+)\]/);
-                        if (numbered) itemDiv.appendChild(createCategorySwitch(numbered[1]));
+                        const references = Array.isArray(item.findingReferences) ? item.findingReferences : (numbered ? [numbered[1]] : []);
+                        references.forEach(id => itemDiv.appendChild(createCategorySwitch(id)));
                     } else if (item.type === 'prose') {
                         itemDiv.appendChild(createTextArea(item.label, item.text, `${itemPath}.text`));
                     }
@@ -1290,6 +1291,20 @@
                         if (typeof value === 'string') { const r = rewrite(value); if (r !== value) { obj[key] = r; changed++; } }
                         else visit(value);
                     });
+                    if (Array.isArray(obj.findingReferences) && typeof obj.findingText === 'string') {
+                        const pattern = /(?:Abweichungen|Empfehlungen): siehe Kapitel 7\.2 \([^)]*\)\./g;
+                        if (pattern.test(obj.findingText)) {
+                            const assessment = obj.findingText.replace(pattern, '')
+                                .replace('Diese Feststellung ist eine Empfehlung, keine Abweichung.', '').trim();
+                            const deviations = obj.findingReferences.filter(id => !id.startsWith('E-'));
+                            const recommendations = obj.findingReferences.filter(id => id.startsWith('E-'));
+                            const parts = [assessment];
+                            if (deviations.length) parts.push(`Abweichungen: siehe Kapitel 7.2 (${deviations.join(', ')}).`);
+                            else if (recommendations.length) parts.push('Diese Feststellung ist eine Empfehlung, keine Abweichung.');
+                            if (recommendations.length) parts.push(`Empfehlungen: siehe Kapitel 7.2 (${recommendations.join(', ')}).`);
+                            obj.findingText = parts.filter(Boolean).join(' ');
+                        }
+                    }
                 }
             };
             const rewrite = (text) => {
