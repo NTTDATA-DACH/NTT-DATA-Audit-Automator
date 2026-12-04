@@ -459,14 +459,29 @@ class ReportFinalizer:
 
     def _rebuild_tables(self, report: Dict[str, Any], findings: List[Finding], findings_by_key: Dict[str, Finding]) -> None:
         tables = report["bsiAuditReport"]["anhang"]["abweichungenUndEmpfehlungen"]
+        id_map = {
+            canonical_id(f.key): self._final_id_of(findings_by_key, f.key)
+            for f in findings if ID_RE.fullmatch(f.key)
+        }
+
+        def remap(text: str) -> str:
+            return ID_RE.sub(lambda m: id_map.get(canonical_id(m.group()), m.group()), text)
+
         for category, table_key in FINDINGS_TABLES.items():
             if table_key not in tables:
                 continue
             kept = [f for f in findings if f.category == category and not f.dropped]
             for f in kept:
+                for column in DESCRIPTION_COLUMNS:
+                    if isinstance(f.row.get(column), str):
+                        # Historical reports sometimes repeat their own row number in the description.
+                        text = re.sub(r"^\s*(?:AG|AS|E)-\d+\s*\.?\s*:?\s*", "", f.row[column])
+                        f.row[column] = remap(text)
                 f.row["Nummer"] = f.final_id
                 if f.closed_by:
                     f.row["Status"] = f"Geschlossen, siehe {self._final_id_of(findings_by_key, f.closed_by)}"
+                elif isinstance(f.row.get("Status"), str):
+                    f.row["Status"] = remap(f.row["Status"])
             kept.sort(key=lambda f: (parse_finding_id(f.final_id)[1] or 10**9, f.order))
             tables[table_key].setdefault("table", {})["rows"] = [f.row for f in kept]
 

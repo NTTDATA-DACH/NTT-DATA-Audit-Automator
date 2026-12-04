@@ -425,6 +425,17 @@ def test_regrading_updates_reference_wording_without_losing_assessment():
     assert "Abweichungen:" not in item["findingText"]
 
 
+def test_chapter_seven_embedded_references_follow_final_numbers():
+    report = _report()
+    rows = _rows(report, "empfehlungen")
+    rows[1]["Beschreibung der Empfehlung"] = f"E-9.: {NEW_E_SCOPE} Ergänzend siehe AG-190."
+    rows[1]["Status"] = "Offen, siehe AG-192"
+    out, _, _, _ = _finalize(report, NO_GROUPS)
+    row = _rows(out, "empfehlungen")[1]
+    assert row["Beschreibung der Empfehlung"] == f"{NEW_E_SCOPE} Ergänzend siehe AG-101."
+    assert row["Status"] == "Offen, siehe AG-103"
+
+
 def test_run_without_a_report_fails_with_a_clear_message():
     finalizer = ReportFinalizer(_Config(), _FakeGcs(), _FakeAi(NO_GROUPS))
     with pytest.raises(FileNotFoundError, match="generate-report"):
