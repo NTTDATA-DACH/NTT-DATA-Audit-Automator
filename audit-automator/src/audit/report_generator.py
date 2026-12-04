@@ -413,6 +413,16 @@ class ReportGenerator:
                     report, "bsiAuditReport.vorOrtAudit.risikoanalyseA5.zusammenfassungDerRisikoanalyse",
                     data["zusammenfassungDerRisikoanalyse"],
                 )
+            ergebnis = data.get("ergebnisDerRisikoanalyse")
+            if isinstance(ergebnis, dict) and "votum" in ergebnis:
+                content = self._ensure_list_path_exists(
+                    report, "bsiAuditReport.vorOrtAudit.risikoanalyseA5.ergebnisDerRisikoanalyse.content",
+                    min_length=0,
+                )
+                for item in content:
+                    if item.get("type") == "prose":
+                        item["text"] = ergebnis["votum"]
+                        break
 
     def _populate_chapter_7(self, report: dict, stage_data: dict) -> None:
         """Populates Chapter 7 (Anhang) content into the report."""

@@ -267,6 +267,11 @@ def test_planned_measure_rows_carry_the_a4_status(catalog):
     _, rows = _run(runner, plan, extracted)
 
     assert [r["bewertung"] for r in rows] == ["Teilweise umgesetzt", "Nicht umgesetzt", "", ""]
+    assert "nicht als umgesetzt gekennzeichnet" in rows[0]["auditfeststellung"]
+    assert "Verschlüsselung der Datenbank" in rows[0]["auditfeststellung"]
+    assert "nicht als umgesetzt gekennzeichnet" in rows[1]["auditfeststellung"]
+    assert "nicht auffindbar" in rows[2]["auditfeststellung"]
+    assert rows[3]["auditfeststellung"] == ""
     assert rows[0]["dokuAntragsteller"] == (
         "Anforderung SYS.1.1.A30 im Grundschutz-Check (Zielobjekt SVR-01): Einsatz von Verschlüsselung\n"
         "Umsetzungsstatus: teilweise\n\nNur Backups verschlüsselt."
@@ -274,7 +279,21 @@ def test_planned_measure_rows_carry_the_a4_status(catalog):
     assert rows[0]["massnahme"] == "Verschlüsselung der Datenbank"   # the plan's wording is kept
     assert rows[2]["dokuAntragsteller"].startswith("In der Risikoanalyse als Maßnahme enthalten (Kap. 6.2).")
     assert "Keine Angabe" in rows[3]["dokuAntragsteller"]
-    assert all(r["abweichungen"] == "" and r["auditfeststellung"] == "" for r in rows)
+    assert all(r["abweichungen"] == "" for r in rows)
+
+
+def test_risikoanalyse_votum_includes_generated_deviations():
+    summary = {"findings": [
+        {"category": "AG", "description": "Eine Maßnahme ist nicht umgesetzt."},
+        {"category": "AG", "description": "Eine weitere Maßnahme fehlt."},
+    ]}
+    assert Chapter5Runner._risikoanalyse_votum(summary) == (
+        "Bei der Prüfung der Risikoanalyse wurden folgende Abweichungen festgestellt: "
+        "Eine Maßnahme ist nicht umgesetzt. Eine weitere Maßnahme fehlt."
+    )
+    assert Chapter5Runner._risikoanalyse_votum({"finding": {"category": "OK", "description": "Keine."}}) == (
+        "Bei der Prüfung der Risikoanalyse wurden keine Abweichungen festgestellt."
+    )
 
 
 def test_a_quoted_requirement_id_wins_and_the_zielobjekt_breaks_ties(catalog):
