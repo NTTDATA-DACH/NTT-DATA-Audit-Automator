@@ -366,7 +366,7 @@
                                 if (item.answer === true) answerText = 'Ja';
                                 if (item.answer === false) answerText = 'Nein';
                                 itemDiv.appendChild(createStaticDisplay(item.questionText, answerText));
-                            } else if (item.type === 'prose') {
+                            } else if (item.type === 'prose' || item.type === 'finding') {
                                 itemDiv.appendChild(createStaticDisplay(item.label, item.text || item.findingText));
                             }
                             chapterDiv.appendChild(itemDiv);
