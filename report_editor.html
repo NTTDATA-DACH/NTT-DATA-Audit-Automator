@@ -484,6 +484,54 @@
                 }
                 setValueByPath(reportData, path, value);
             });
+            syncFindingReferencesMetadata(reportData.bsiAuditReport);
+        }
+
+        function extractFindingIdsFromText(text) {
+            const source = String(text || '');
+            const clauseRe = /^\s*\[((?:AG|AS|E)-\d+)\]|(?:\b(?:Abweichungen|Empfehlungen):\s*siehe\s+Kapitel\s+7(?:\.2)?\s*\(([^)]*)\))|(?:\bsiehe\s+Kapitel\s+7(?:\.2)?\s*\(([^)]*)\))|(?:\b(?:siehe|vgl\.?)\s+((?:(?:AG|AS|E)-\d+(?:\s*(?:,|und|sowie|\/)\s*)?)+))/gi;
+            const found = [];
+            let match;
+            while ((match = clauseRe.exec(source)) !== null) {
+                const seg = match[1] || match[2] || match[3] || match[4] || '';
+                const ids = seg.match(/(?<![A-Za-z0-9_-])(?:AG|AS|E)-\d+(?![A-Za-z0-9_-])/g) || [];
+                ids.forEach(id => { if (!found.includes(id)) found.push(id); });
+            }
+            return found;
+        }
+
+        function refreshReferenceWording(text, refs, isSummary) {
+            const pattern = /(?:Abweichungen|Empfehlungen): siehe Kapitel 7\.2 \([^)]*\)\./g;
+            if (!pattern.test(text)) return text;
+            const base = text.replace(pattern, '')
+                .replace('Diese Feststellung ist eine Empfehlung, keine Abweichung.', '').trim();
+            const deviations = refs.filter(id => !id.startsWith('E-'));
+            const recommendations = refs.filter(id => id.startsWith('E-'));
+            const parts = [base];
+            if (deviations.length) parts.push(`Abweichungen: siehe Kapitel 7.2 (${deviations.join(', ')}).`);
+            else if (recommendations.length && !isSummary) parts.push('Diese Feststellung ist eine Empfehlung, keine Abweichung.');
+            if (recommendations.length) parts.push(`Empfehlungen: siehe Kapitel 7.2 (${recommendations.join(', ')}).`);
+            return parts.filter(Boolean).join(' ');
+        }
+
+        function syncFindingReferencesMetadata(node) {
+            if (Array.isArray(node)) {
+                node.forEach(syncFindingReferencesMetadata);
+                return;
+            }
+            if (!node || typeof node !== 'object') return;
+            if (Array.isArray(node.findingReferences)) {
+                const isSummary = node.type === 'prose';
+                const textKey = typeof node.findingText === 'string' ? 'findingText' : (typeof node.text === 'string' ? 'text' : null);
+                if (textKey) {
+                    const visible = extractFindingIdsFromText(node[textKey]);
+                    node.findingReferences = visible;
+                    node[textKey] = refreshReferenceWording(node[textKey], visible, isSummary);
+                }
+            }
+            Object.keys(node).forEach(key => {
+                if (key !== 'table' && key !== 'anhang') syncFindingReferencesMetadata(node[key]);
+            });
         }
 
         function createSidebarNav(data) {
@@ -633,7 +681,8 @@
                         const note = finalizerNoteForChapterItem(itemPath);
                         if (note) itemDiv.appendChild(note);
                         const numbered = String(item.findingText || '').match(/^\[((?:AS|AG|E)-\d+)\]/);
-                        if (numbered) itemDiv.appendChild(createCategorySwitch(numbered[1]));
+                        const references = Array.isArray(item.findingReferences) ? item.findingReferences : (numbered ? [numbered[1]] : []);
+                        references.forEach(id => itemDiv.appendChild(createCategorySwitch(id)));
                     } else if (item.type === 'prose') {
                         itemDiv.appendChild(createTextArea(item.label, item.text, `${itemPath}.text`));
                     }
@@ -913,7 +962,7 @@
                                 anf.abweichungen, 
                                 `${aPath}.abweichungen`,
                                 true,
-                                { baustein: pruefung.baustein, anforderungId: anf.nummer }
+                                { baustein: pruefung.baustein, anforderungId: anf.nummer, subchapter: pruefung.subchapterNumber || '5.5.2' }
                             ));
                             
                             fieldset.appendChild(anfBlock);
@@ -962,7 +1011,7 @@
                     mBlock.appendChild(pmGroup);
 
                     mBlock.appendChild(createTextArea('Auditfeststellung im Detail', massnahme.auditfeststellung, `${mPath}.auditfeststellung`));
-                    mBlock.appendChild(createTextArea('Abweichungen und Empfehlungen', massnahme.abweichungen, `${mPath}.abweichungen`, true, { anforderungId: massnahme.massnahme, baustein: 'Risikoanalyse' }));
+                    mBlock.appendChild(createTextArea('Abweichungen und Empfehlungen', massnahme.abweichungen, `${mPath}.abweichungen`, true, { anforderungId: massnahme.massnahme, baustein: 'Risikoanalyse', subchapter: '5.6.2' }));
                     
                     container.appendChild(mBlock);
                 });
@@ -1274,36 +1323,108 @@
         }
 
         function rewriteFindingReferences(node, oldId, newId, oldCategory, newCategory, descriptionNorm) {
-            // Returns the number of strings changed. The id must not be part of a longer id
-            // ("AG-19" inside "AG-190"), hence the boundaries.
-            const idPattern = new RegExp(`(^|[^A-Za-z0-9-])${oldId}(?![0-9])`, 'g');
+            // Scoped to reference-bearing fields so customer data ('Raum E-02') stays untouched.
+            const idPattern = new RegExp(`(^|[^A-Za-z0-9_-])${oldId}(?![0-9A-Za-z_-])`, 'g');
             let changed = 0;
-            const visit = (obj) => {
-                if (Array.isArray(obj)) {
-                    obj.forEach((value, index) => {
-                        if (typeof value === 'string') { const r = rewrite(value); if (r !== value) { obj[index] = r; changed++; } }
-                        else visit(value);
-                    });
-                } else if (obj && typeof obj === 'object') {
-                    Object.keys(obj).forEach(key => {
-                        const value = obj[key];
-                        if (typeof value === 'string') { const r = rewrite(value); if (r !== value) { obj[key] = r; changed++; } }
-                        else visit(value);
-                    });
-                }
-            };
             const rewrite = (text) => {
                 let result = text.replace(idPattern, `$1${newId}`);
-                // A not yet numbered Feststellung ("[AG] text", before the final stage) is
-                // recognised by its text and gets the new category.
                 const unnumbered = result.match(/^\[(AS|AG|E)\]\s*(.*)$/s);
                 if (unnumbered && unnumbered[1] === oldCategory && normalizeFindingText(unnumbered[2]) === descriptionNorm) {
                     result = `[${newCategory}] ${unnumbered[2]}`;
                 }
                 return result;
             };
+            const visit = (obj, chapterKey = '') => {
+                if (Array.isArray(obj)) {
+                    obj.forEach(item => visit(item, chapterKey));
+                    return;
+                }
+                if (!obj || typeof obj !== 'object') return;
+                if (Array.isArray(obj.findingReferences)) {
+                    const nextRefs = Array.from(new Set(obj.findingReferences.map(id => id === oldId ? newId : id)));
+                    if (JSON.stringify(nextRefs) !== JSON.stringify(obj.findingReferences)) {
+                        obj.findingReferences = nextRefs;
+                        changed++;
+                    }
+                }
+                if (obj.type === 'finding' && typeof obj.findingText === 'string') {
+                    const r = rewrite(obj.findingText);
+                    if (r !== obj.findingText) { obj.findingText = r; changed++; }
+                    if (Array.isArray(obj.findingReferences)) {
+                        obj.findingText = refreshReferenceWording(obj.findingText, obj.findingReferences, false);
+                    }
+                    return;
+                }
+                if (obj.type === 'prose' && typeof obj.text === 'string' && !['titlePage', 'allgemeines', 'erstellungEinesPruefplans', 'anhang'].includes(chapterKey)) {
+                    const r = rewrite(obj.text);
+                    if (r !== obj.text) { obj.text = r; changed++; }
+                    if (Array.isArray(obj.findingReferences)) {
+                        obj.text = refreshReferenceWording(obj.text, obj.findingReferences, true);
+                    }
+                    return;
+                }
+                Object.keys(obj).forEach(key => {
+                    const nextChapter = chapterKey || key;
+                    if (['titlePage', 'allgemeines', 'erstellungEinesPruefplans'].includes(nextChapter)) return;
+                    const value = obj[key];
+                    if ((key === 'gesamteinschaetzung' || key === 'abweichungen' || key === 'Status') && typeof value === 'string') {
+                        const r = rewrite(value);
+                        if (r !== value) { obj[key] = r; changed++; }
+                    } else if ((key === 'Beschreibung der Abweichung' || key === 'Beschreibung der Empfehlung') && typeof value === 'string') {
+                        const r = value.replace(new RegExp(`(\\b(?:siehe|vgl\\.?)\\s+)${oldId}(?![0-9A-Za-z_-])`, 'gi'), `$1${newId}`);
+                        if (r !== value) { obj[key] = r; changed++; }
+                    } else if (key !== 'referenzdokumente' && typeof value === 'object' && value !== null) {
+                        visit(value, nextChapter);
+                    }
+                });
+            };
             visit(node);
             return changed;
+        }
+
+        function removeDeletedFindingReference(node, deletedId) {
+            const singleIdRe = new RegExp(`(^|[^A-Za-z0-9_-])${deletedId}(?![0-9A-Za-z_-])`, 'g');
+            const stripClauseId = (text, isSummary) => {
+                let updated = refreshReferenceWording(
+                    text,
+                    extractFindingIdsFromText(text).filter(id => id !== deletedId),
+                    isSummary
+                );
+                updated = updated.replace(
+                    new RegExp(`\\s*(?:,\\s*)?(?:siehe|vgl\\.?)\\s+(?:Kapitel\\s+7(?:\\.2)?\\s*\\(?\\s*)?${deletedId}\\)?\\.?`, 'gi'),
+                    ''
+                );
+                return updated.trim();
+            };
+            const visit = (obj, chapterKey = '') => {
+                if (Array.isArray(obj)) { obj.forEach(item => visit(item, chapterKey)); return; }
+                if (!obj || typeof obj !== 'object') return;
+                const isSummary = obj.type === 'prose';
+                if (Array.isArray(obj.findingReferences) && obj.findingReferences.includes(deletedId)) {
+                    obj.findingReferences = obj.findingReferences.filter(id => id !== deletedId);
+                }
+                if (obj.type === 'finding' && typeof obj.findingText === 'string') {
+                    obj.findingText = stripClauseId(obj.findingText, false);
+                } else if (isSummary && typeof obj.text === 'string' && !['titlePage', 'allgemeines', 'erstellungEinesPruefplans', 'anhang'].includes(chapterKey)) {
+                    obj.text = stripClauseId(obj.text, true);
+                }
+                if (typeof obj.gesamteinschaetzung === 'string') {
+                    obj.gesamteinschaetzung = stripClauseId(obj.gesamteinschaetzung, true);
+                }
+                if (typeof obj.Status === 'string' && singleIdRe.test(obj.Status)) {
+                    obj.Status = stripClauseId(obj.Status, true) || 'Offen';
+                }
+                if (typeof obj.abweichungen === 'string' && singleIdRe.test(obj.abweichungen)) {
+                    obj.abweichungen = obj.abweichungen.replace(singleIdRe, '$1').replace(/\s*,\s*,/g, ',').replace(/^[\s,]+|[\s,]+$/g, '');
+                }
+                Object.keys(obj).forEach(key => {
+                    const nextChapter = chapterKey || key;
+                    if (key !== 'referenzdokumente' && typeof obj[key] === 'object' && obj[key] !== null) {
+                        visit(obj[key], nextChapter);
+                    }
+                });
+            };
+            visit(node);
         }
 
         function changeFindingCategory(oldId, newCategory) {
@@ -1376,7 +1497,11 @@
 
             const tableRows = getValueByPath(reportData, path);
             if (Array.isArray(tableRows) && !isNaN(rowIndex)) {
-                tableRows.splice(rowIndex, 1);
+                const [removed] = tableRows.splice(rowIndex, 1);
+                const removedId = path.includes('abweichungenUndEmpfehlungen') && removed ? String(removed['Nummer'] || '').trim() : '';
+                if (/^(?:AG|AS|E)-\d+$/.test(removedId)) {
+                    removeDeletedFindingReference(reportData.bsiAuditReport, removedId);
+                }
                 markDirty();
                 renderReport(reportData);
             }
@@ -1423,15 +1548,16 @@
                 });
                 const maxNumber = existingNumbers.length > 0 ? Math.max(...existingNumbers) : 0;
                 const nextIdNumber = maxNumber + 1;
-                const newId = `${idPrefix}-${nextIdNumber}`;
+                const newId = `${idPrefix}-${String(nextIdNumber).padStart(2, '0')}`;
 
                 const anforderungId = context.anforderungId || 'N/A';
                 const bausteinContext = context.baustein || 'N/A';
+                const subchapter = context.subchapter || (bausteinContext === 'Risikoanalyse' ? '5.6.2' : '5.5.2');
 
                 const newFinding = {
                     "Nummer": newId,
                     [descriptionKey]: `[${anforderungId}] ${findingText}`,
-                    "Quelle (Kapitel)": bausteinContext === 'Risikoanalyse' ? `5.6.x (${bausteinContext})` : `5.5.x (${bausteinContext})`,
+                    "Quelle (Kapitel)": `${subchapter} (${bausteinContext})`,
                     "Behebungsfrist": category !== 'E' ? "30 Tage nach Audit" : "N/A",
                     "Status": category !== 'E' ? "Offen" : "Zur Umsetzung empfohlen"
                 };
