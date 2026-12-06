@@ -81,7 +81,7 @@ The goal is to convert the semi-structured `Grundschutz-Check` PDF into structur
 
 ### **Phase 2.3: Semantic Block Grouping**
 **BlockGrouper** uses deterministic marker-based algorithm:
-1. **Marker Detection:** Finds exact Zielobjekt identifiers as section markers
+1. **Marker Detection:** Finds exact Zielobjekt identifiers as section markers (Kürzel, name, or combined headings such as `S001 Fileserver`, `Fileserver (S001)`, disambiguating shared names via Kürzel)
 2. **Position-Based Assignment:** Content between markers assigned to appropriate Zielobjekt
 3. **Hierarchical Preservation:** Maintains document's natural block structure
 

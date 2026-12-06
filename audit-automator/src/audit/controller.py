@@ -19,6 +19,7 @@ from src.audit.stages.stage_5_vor_ort_audit import Chapter5Runner
 from src.audit.stages.stage_7_anhang import Chapter7Runner
 from src.audit.stages.stage_gs_check_extraction import GrundschutzCheckExtractionRunner
 from src.audit.staleness import stale_inputs
+from src.audit.finding_sources import section_number, source_key
 
 class AuditController:
     """Orchestrates the entire staged audit process with lazy initialization of runners."""
@@ -87,7 +88,7 @@ class AuditController:
         return converted
 
     @staticmethod
-    def _process_new_finding(finding: Dict[str, Any], stage_name: str) -> Dict[str, Any]:
+    def _process_new_finding(finding: Dict[str, Any], stage_name: str, key_path: Tuple[str, ...] = ()) -> Dict[str, Any]:
         """Converts a newly generated finding; the ID is assigned when it is persisted."""
         category = finding.get("category")
         if category not in ("AG", "AS", "E"):
@@ -100,13 +101,15 @@ class AuditController:
         return {
             "category": category,
             "description": finding.get("description"),
-            "source_chapter": stage_name.replace('Chapter-', '')
+            "source_chapter": section_number(stage_name, key_path),
+            "stage": stage_name,
+            "source_key": source_key(key_path),
         }
 
-    def _extract_findings_recursive(self, data: Any) -> List[Dict[str, Any]]:
+    def _extract_findings_recursive(self, data: Any, key_path: Tuple[str, ...] = ()) -> List[Tuple[Dict[str, Any], Tuple[str, ...]]]:
         """
         Recursively traverses a data structure to find all structured `finding` objects.
-        Returns a flat list of all findings discovered. This method does NOT handle
+        Returns a flat list of (finding, key_path) pairs. This method does NOT handle
         the `all_findings` key from Scan-Report, as that is handled separately.
         """
         found = []
@@ -114,23 +117,23 @@ class AuditController:
             if 'finding' in data and isinstance(data['finding'], dict):
                 finding_obj = data['finding']
                 if finding_obj and finding_obj.get('category') != 'OK':
-                    found.append(finding_obj)
+                    found.append((finding_obj, key_path))
             # A section with several deficiencies lists them as `findings`: each becomes its
             # own row in chapter 7.2, with its own number.
             if isinstance(data.get('findings'), list):
                 found.extend(
-                    f for f in data['findings']
+                    (f, key_path) for f in data['findings']
                     if isinstance(f, dict) and f.get('category') and f.get('category') != 'OK'
                 )
 
             for key, value in data.items():
                 if key == 'findings' and isinstance(value, list):
                     continue
-                found.extend(self._extract_findings_recursive(value))
+                found.extend(self._extract_findings_recursive(value, key_path + (str(key),)))
         
         elif isinstance(data, list):
             for item in data:
-                found.extend(self._extract_findings_recursive(item))
+                found.extend(self._extract_findings_recursive(item, key_path))
         
         return found
 
@@ -155,9 +158,19 @@ class AuditController:
 
         # Standard recursive search for newly generated findings
         return [
-            self._process_new_finding(finding, stage_name)
-            for finding in self._extract_findings_recursive(result_data)
+            self._process_new_finding(finding, stage_name, key_path)
+            for finding, key_path in self._extract_findings_recursive(result_data)
         ]
+
+    @staticmethod
+    def _stage_of(finding: Dict[str, Any]) -> str:
+        """The stage a stored finding came from, supporting legacy findings without `stage`."""
+        if finding.get("stage"):
+            return str(finding["stage"])
+        source = str(finding.get("source_chapter", ""))
+        if source.startswith("Previous Audit"):
+            return "Scan-Report"
+        return f"Chapter-{source.split('.')[0]}"
 
     def _save_stage_findings(self, stage_name: str, stage_findings: List[Dict[str, Any]]) -> None:
         """
@@ -175,10 +188,17 @@ class AuditController:
         except Exception as e:
             logging.warning(f"Could not load or parse existing findings file: {e}. Starting with an empty list.")
 
-        if stage_name == "Scan-Report":
-            kept = [f for f in current_findings if not str(f.get("source_chapter", "")).startswith("Previous Audit")]
-        else:
-            kept = [f for f in current_findings if f.get("source_chapter") != stage_name.replace('Chapter-', '')]
+        kept = [f for f in current_findings if self._stage_of(f) != stage_name]
+
+        # Previous-audit findings keep their original IDs; if Scan-Report arrives after a parallel
+        # stage already took e.g. E-1 while the previous report had E-01, re-assign the colliding
+        # current-audit finding so canonical IDs in all_findings.json stay unique.
+        prev_canonical = set()
+        for f in kept + stage_findings:
+            if str(f.get("source_chapter", "")).startswith("Previous Audit"):
+                cat, num = self._parse_finding_id(f.get("id"))
+                if cat and num > 0:
+                    prev_canonical.add((cat, num))
 
         counters = defaultdict(int)
         for finding in kept + stage_findings:
@@ -186,7 +206,16 @@ class AuditController:
             if category and num > 0:
                 counters[category] = max(counters[category], num)
 
-        merged = list(kept)
+        merged = []
+        for finding in kept:
+            cat, num = self._parse_finding_id(finding.get("id"))
+            is_prev = str(finding.get("source_chapter", "")).startswith("Previous Audit")
+            if not is_prev and cat and (cat, num) in prev_canonical:
+                counters[cat] += 1
+                merged.append({**finding, "id": f"{cat}-{counters[cat]}"})
+            else:
+                merged.append(finding)
+
         for finding in stage_findings:
             if finding.get("id"):
                 merged.append(finding)  # ID preserved from a previous report

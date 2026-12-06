@@ -13,17 +13,46 @@
           "items": {
             "type": "object",
             "properties": {
-              "Nr.": { "type": "string", "description": "Running number as in chapter 3.3.8." },
-              "Bezeichnung": { "type": "string", "description": "Copied unchanged from chapter 3.3.8." },
-              "Beschreibung": { "type": "string", "description": "Copied unchanged from chapter 3.3.8." },
-              "Ableitung des Schutzbedarfs nachvollziehbar": { "type": "string", "enum": ["Ja", "Nein"] },
-              "Verknüpfungen zu Zielobjekten nachvollziehbar": { "type": "string", "enum": ["Ja", "Nein"] }
+              "Nr.": {
+                "type": "string",
+                "description": "Running number as in chapter 3.3.8."
+              },
+              "Bezeichnung": {
+                "type": "string",
+                "description": "Copied unchanged from chapter 3.3.8."
+              },
+              "Beschreibung": {
+                "type": "string",
+                "description": "Copied unchanged from chapter 3.3.8."
+              },
+              "Ableitung des Schutzbedarfs nachvollziehbar": {
+                "type": "string",
+                "enum": [
+                  "Ja",
+                  "Nein"
+                ]
+              },
+              "Verknüpfungen zu Zielobjekten nachvollziehbar": {
+                "type": "string",
+                "enum": [
+                  "Ja",
+                  "Nein"
+                ]
+              }
             },
-            "required": ["Nr.", "Bezeichnung", "Beschreibung", "Ableitung des Schutzbedarfs nachvollziehbar", "Verknüpfungen zu Zielobjekten nachvollziehbar"]
+            "required": [
+              "Nr.",
+              "Bezeichnung",
+              "Beschreibung",
+              "Ableitung des Schutzbedarfs nachvollziehbar",
+              "Verknüpfungen zu Zielobjekten nachvollziehbar"
+            ]
           }
         }
       },
-      "required": ["rows"]
+      "required": [
+        "rows"
+      ]
     },
     "finding": {
       "type": "object",
@@ -32,15 +61,30 @@
         "category": {
           "type": "string",
           "description": "Category of the finding: 'AG' (Minor Deviation), 'AS' (Major Deviation), 'E' (Recommendation), or 'OK'.",
-          "enum": ["AG", "AS", "E", "OK"]
+          "enum": [
+            "AG",
+            "AS",
+            "E",
+            "OK"
+          ]
         },
         "description": {
           "type": "string",
           "description": "A clear, concise description of the finding, including evidence and document reference."
+        },
+        "assessment": {
+          "type": "string",
+          "description": "Concise, natural German assessment of the section: positive results only where evidenced; distinguish proven deviations from insufficient evidence. Do not repeat detailed deficiencies or remedies; retain those with evidence in description exclusively for Chapter 7."
         }
       },
-      "required": ["category", "description"]
+      "required": [
+        "category",
+        "description"
+      ]
     }
   },
-  "required": ["table", "finding"]
+  "required": [
+    "table",
+    "finding"
+  ]
 }

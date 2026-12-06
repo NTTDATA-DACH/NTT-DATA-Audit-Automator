@@ -29,8 +29,8 @@ class Chapter4Runner:
     # Bausteine (ISMS.1 plus five); the model tends to over-deliver, so the plan is cut here.
     BAUSTEIN_LIMITS = {"auswahlBausteineErstRezertifizierung": 6}
     MANDATORY_BAUSTEIN = "ISMS.1"
-    # Process-layer Bausteine apply to the whole Informationsverbund; the ground-truth
-    # extraction deliberately leaves them out of baustein_to_zielobjekt_mapping.
+    # Process-layer Bausteine apply to the whole Informationsverbund unless the
+    # baustein_to_zielobjekt_mapping lists a specific Zielobjekt for them.
     PROCESS_LAYERS = frozenset({"ISMS", "ORP", "CON", "OPS", "DER"})
     INFORMATIONSVERBUND_KUERZEL = INFORMATIONSVERBUND_KUERZEL
 

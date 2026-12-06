@@ -125,9 +125,11 @@ RISIKOANALYSE_MASSNAHMEN_BASE = f"{INTERMEDIARY_BASE}/risikoanalyse"
 # A duplicate group is applied only when the model is at least this sure; groups below the
 # threshold are logged for the auditor and leave the report untouched.
 FINALIZER_CONFIDENCE_THRESHOLD = 0.9
-# A model group may fold at most this many findings of the current audit into one. Larger
-# groups are topic clusters ("everything about A.1") rather than one deficiency and are left
-# for the auditor, as are groups that mix categories within one audit.
+# More than this many current recommendations pointing in the same direction (i.e. >= 8)
+# become one structural AG in the finalizer; up to this count they remain individual E rows.
+FINALIZER_RECOMMENDATION_AG_THRESHOLD = 7
+# A semantic duplicate group may fold at most this many findings of the current audit into one.
+# Larger groups are topic clusters ("everything about A.1") and are left for the auditor.
 FINALIZER_MAX_NEW_PER_GROUP = 3
 
 # =============================================================================

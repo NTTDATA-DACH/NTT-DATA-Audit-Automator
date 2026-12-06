@@ -267,14 +267,71 @@ def test_planned_measure_rows_carry_the_a4_status(catalog):
     _, rows = _run(runner, plan, extracted)
 
     assert [r["bewertung"] for r in rows] == ["Teilweise umgesetzt", "Nicht umgesetzt", "", ""]
-    assert rows[0]["dokuAntragsteller"] == (
-        "Anforderung SYS.1.1.A30 im Grundschutz-Check (Zielobjekt SVR-01): Einsatz von Verschlüsselung\n"
-        "Umsetzungsstatus: teilweise\n\nNur Backups verschlüsselt."
-    )
+    assert "nicht als umgesetzt gekennzeichnet" in rows[0]["auditfeststellung"]
+    assert "Verschlüsselung der Datenbank" in rows[0]["auditfeststellung"]
+    assert "nicht als umgesetzt gekennzeichnet" in rows[1]["auditfeststellung"]
+    assert "nicht auffindbar" in rows[2]["auditfeststellung"]
+    assert rows[3]["auditfeststellung"] == ""
+    assert rows[0]["dokuAntragsteller"] == "Umsetzungsstatus: teilweise\n\nNur Backups verschlüsselt."
     assert rows[0]["massnahme"] == "Verschlüsselung der Datenbank"   # the plan's wording is kept
     assert rows[2]["dokuAntragsteller"].startswith("In der Risikoanalyse als Maßnahme enthalten (Kap. 6.2).")
     assert "Keine Angabe" in rows[3]["dokuAntragsteller"]
-    assert all(r["abweichungen"] == "" and r["auditfeststellung"] == "" for r in rows)
+    assert all(r["abweichungen"] == "" for r in rows)
+
+
+def test_a4_documentation_matches_552_and_is_limited_to_300_characters_with_ellipsis(catalog):
+    runner = _runner(catalog)
+    extracted = dict([
+        _entry("RA.1.A3", "APP-02", "Nein", titel="Härtung", erlaeuterung="x" * 500),
+    ])
+    _, rows = _run(runner, _chapter_4(("Härtung der Applikation", "APP-02")), extracted)
+    documentation = rows[0]["dokuAntragsteller"]
+    assert len(documentation) == 300
+    assert documentation.startswith("Umsetzungsstatus: Nein\n\n")
+    assert documentation.endswith("…")
+
+    # Multi-object entries share the 300-char cell budget while keeping every Zielobjekt label.
+    multi = dict([
+        _entry("RA.1.A3", "SVR-01", "Ja", titel="Härtung", erlaeuterung="a" * 300),
+        _entry("RA.1.A3", "SVR-02", "teilweise", titel="Härtung", erlaeuterung="b" * 300),
+    ])
+    _, multi_rows = _run(runner, _chapter_4(("Härtung", "Gesamt")), multi)
+    assert len(multi_rows[0]["dokuAntragsteller"]) <= 300
+    assert "SVR-01" in multi_rows[0]["dokuAntragsteller"] and "SVR-02" in multi_rows[0]["dokuAntragsteller"]
+
+
+def test_missing_measure_with_quoted_id_and_empty_fundstelle_still_sets_auditfeststellung(catalog):
+    """Issue #37: _planned_measure must not skip Risikoanalyse lookup when a requirement ID is quoted."""
+    ai = _FakeAiClient([_measure("Sandbox", "MAIL-01", anforderung_id="RA.1.A99", fundstelle="")])
+    runner = _runner(catalog, _FakeRagClient(RA_DOCS), ai)
+    _, rows = _run(runner, _chapter_4(("RA.1.A99 Sandbox", "MAIL-01")), {})
+    assert "nicht auffindbar" in rows[0]["auditfeststellung"]
+    assert "RA.1.A99 Sandbox" in rows[0]["auditfeststellung"]
+
+
+def test_risikoanalyse_votum_distinguishes_deviations_recommendations_and_pending_checks():
+    assert "Abweichungen festgestellt" in Chapter5Runner._risikoanalyse_votum({
+        "answers": [True, None, False, True],
+        "findings": [{"category": "AG", "description": "Offen."}],
+    })
+    rec_only = Chapter5Runner._risikoanalyse_votum({
+        "answers": [True, None, True, True],
+        "findings": [{"category": "E", "description": "Empfehlung."}],
+    })
+    assert "keine Abweichungen, jedoch Empfehlungen" in rec_only
+    assert "steht noch aus" in rec_only
+
+    unassessed = Chapter5Runner._risikoanalyse_votum({
+        "answers": [None, None, None, True],
+        "finding": {"category": "OK", "description": "Keine."},
+    })
+    assert "keine Abweichungen festgestellt" not in unassessed
+    assert "reichen die Nachweise" in unassessed
+
+    assert Chapter5Runner._risikoanalyse_votum({
+        "answers": [True, True, True, True],
+        "finding": {"category": "OK", "description": "Keine."},
+    }) == "Bei der Prüfung der Risikoanalyse wurden keine Abweichungen festgestellt."
 
 
 def test_a_quoted_requirement_id_wins_and_the_zielobjekt_breaks_ties(catalog):
@@ -293,7 +350,10 @@ def test_a_quoted_requirement_id_wins_and_the_zielobjekt_breaks_ties(catalog):
     # Row 1: ID quoted, Zielobjekt named by its name; row 2: title match narrowed by Kürzel;
     # row 3: the Zielobjekt resolves neither, so the one requirement is shown on both objects.
     assert [r["bewertung"] for r in rows] == ["Umgesetzt", "Nicht umgesetzt", "Teilweise umgesetzt"]
-    assert "für 2 Zielobjekte" in rows[2]["dokuAntragsteller"]
+    assert rows[2]["dokuAntragsteller"] == (
+        "Zielobjekt SVR-01 — Umsetzungsstatus: Ja\n\nx\n\n"
+        "Zielobjekt SVR-02 — Umsetzungsstatus: Nein\n\nx"
+    )
 
 
 # ---------------------------------------------------------------- Verbund-level Risikoanalyse
@@ -318,11 +378,13 @@ def test_a_measure_for_the_whole_verbund_is_checked_on_every_zielobjekt_that_car
     # Only the open server goes to the A.6 check, with its Zielobjekt.
     q4 = [r for r in ai.requests if r["log"] == "5.6.1-Q4"]
     assert len(q4) == 1 and "SVR-02" in q4[0]["prompt"] and "SVR-01" not in q4[0]["prompt"]
-    # 5.6.2 shows one block per Zielobjekt and the aggregated verdict.
+    # 5.6.2 shows one labeled block per Zielobjekt and the aggregated verdict.
     assert rows[0]["bewertung"] == "Teilweise umgesetzt"
-    assert rows[0]["dokuAntragsteller"].startswith("Anforderung SYS.1.1.A30 im Grundschutz-Check für 3 Zielobjekte: Einsatz von Verschlüsselung\n")
-    assert "- SVR-02: teilweise. Nur Backups." in rows[0]["dokuAntragsteller"]
-    assert "- SVR-01: Ja." in rows[0]["dokuAntragsteller"]
+    assert rows[0]["dokuAntragsteller"] == (
+        "Zielobjekt SVR-01 — Umsetzungsstatus: Ja\n\nx\n\n"
+        "Zielobjekt SVR-02 — Umsetzungsstatus: teilweise\n\nNur Backups.\n\n"
+        "Zielobjekt SVR-03 — Umsetzungsstatus: Ja\n\nx"
+    )
 
 
 def test_a_measure_implemented_on_every_zielobjekt_is_fine(catalog):

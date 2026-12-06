@@ -20,10 +20,11 @@ from src.audit.stages.gs_extraction.anforderung_fields import (
     normalize_anforderungen,
     parse_pruefdatum,
 )
-from src.audit.stages.gs_extraction.zielobjekt_index import ZielobjektIndex
+from src.audit.stages.gs_extraction.zielobjekt_index import ZielobjektIndex, verbund_kuerzel_candidates
 from src.audit.stages.targeted_questions import finding_payload, list_requirement_ids, record_targeted_answer
 from src.audit.async_utils import gather_resilient
-from src.constants import EXTRACTED_CHECK_DATA_PATH, GROUND_TRUTH_MAP_PATH, PROMPT_CONFIG_PATH
+from src.audit.finding_sources import CHAPTER_3_SUMMARY_SCOPES, section_number
+from src.constants import EXTRACTED_CHECK_DATA_PATH, GROUND_TRUTH_MAP_PATH, INFORMATIONSVERBUND_KUERZEL, PROMPT_CONFIG_PATH
 
 class Chapter3Runner:
     """
@@ -222,7 +223,38 @@ class Chapter3Runner:
             if unmet_items and not realisierungsplan_uris:
                 findings.append({"category": "AG", "description": "Es gibt nicht umgesetzte Anforderungen, aber der Realisierungsplan (A.6) wurde nicht gefunden, um die Dokumentation zu überprüfen."})
 
-        return {"detailsZumItGrundschutzCheck": {"answers": answers, **self._finding_payload(findings)}}
+        payload = self._finding_payload(findings)
+        assessment = self._grundschutz_check_assessment(
+            anforderungen, answers, bool(entbehrlich_items and not risikoanalyse_uris),
+            bool(unmet_items and not realisierungsplan_uris), bool(undatable),
+        )
+        if "finding" in payload:
+            payload["finding"]["assessment"] = assessment
+        elif payload.get("findings"):
+            payload["findings"][0].setdefault("assessment", assessment)
+        return {"detailsZumItGrundschutzCheck": {"answers": answers, **payload}}
+
+    @staticmethod
+    def _grundschutz_check_assessment(
+        anforderungen: List[Dict[str, Any]],
+        answers: List[Any],
+        missing_risikoanalyse: bool,
+        missing_realisierungsplan: bool,
+        has_undatable: bool,
+    ) -> str:
+        """Concise evidence-based assessment for 3.6.1 without duplicating Chapter 7 details."""
+        confirmed = sum(a is True for a in answers)
+        parts = [f"Im IT-Grundschutz-Check wurden {len(anforderungen)} Anforderungseinträge ausgewertet ({confirmed} von {len(answers)} Prüfkriterien bestätigt)."]
+        missing_docs = []
+        if missing_risikoanalyse:
+            missing_docs.append("Risikoanalyse (A.5)")
+        if missing_realisierungsplan:
+            missing_docs.append("Realisierungsplan (A.6)")
+        if missing_docs:
+            parts.append(f"Für die Prüfung gegen {', '.join(missing_docs)} lagen keine ausreichenden Nachweise vor.")
+        elif has_undatable:
+            parts.append("Für einen Teil der Anforderungen war das Prüfdatum nicht auswertbar.")
+        return " ".join(parts)
 
     @staticmethod
     def _finding_payload(findings: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -256,6 +288,8 @@ class Chapter3Runner:
             candidates = index.resolve(kuerzel)
             for name in map_names.get(kuerzel, []):
                 candidates |= index.resolve(name)
+            if kuerzel == INFORMATIONSVERBUND_KUERZEL:
+                candidates |= verbund_kuerzel_candidates(index, ground_truth_map)
             if not candidates & checked:
                 names = [n for n in map_names.get(kuerzel, []) if n]
                 missing.append(f"{kuerzel} ({', '.join(names)})" if names else kuerzel)
@@ -394,7 +428,18 @@ class Chapter3Runner:
                     logging.info(f"Chapter-3 '{key}': question {index + 1} is optional and no '{category}' document was delivered; recorded as N/A.")
             if key == "aktualitaetDerReferenzdokumente":
                 coverage_finding = self._check_document_coverage()
-                if coverage_finding['category'] != 'OK': data['finding'] = coverage_finding
+                if coverage_finding['category'] != 'OK':
+                    existing = data.get('finding') if isinstance(data.get('finding'), dict) else {}
+                    ai_assessment = str(existing.get('assessment') or '').strip()
+                    coverage_note = "Für fehlende kritische Referenzdokumente reichen die vorliegenden Nachweise nicht aus."
+                    combined_assessment = " ".join(filter(None, (ai_assessment, coverage_note)))
+                    if existing.get('category') in ('AS', 'AG', 'E') and existing.get('description'):
+                        preserved = dict(existing, assessment=combined_assessment)
+                        data.pop('finding', None)
+                        data['findings'] = [preserved, coverage_finding]
+                    else:
+                        coverage_finding = dict(coverage_finding, assessment=combined_assessment)
+                        data['finding'] = coverage_finding
             return {key: data}
         except Exception as e:
             logging.error(f"Failed to generate for {key}: {e}", exc_info=True)
@@ -422,6 +467,45 @@ class Chapter3Runner:
                 if isinstance(finding, dict) and finding.get('category') != "OK":
                     findings.append(f"- [{finding.get('category')}]: {finding.get('description')}")
         return "\n".join(findings) if findings else "Keine Feststellungen in den vorangegangenen Abschnitten."
+
+    def _get_scoped_summary_input(
+        self, summary_key: str, aggregated_results: Dict[str, Any], processed_results: List[Dict]
+    ) -> str:
+        """Formats only the sections belonging to `summary_key`, including evidenced assessments
+        and non-OK categories so the summary model has both positive and negative context."""
+        scope = CHAPTER_3_SUMMARY_SCOPES.get(summary_key)
+        if not scope:
+            return self._get_findings_from_results(processed_results)
+        lines = []
+        for section_key in scope:
+            result_data = aggregated_results.get(section_key)
+            if not isinstance(result_data, dict):
+                continue
+            sub_no = section_number(self.STAGE_NAME, (section_key,))
+            section_findings = [result_data.get("finding")] + list(result_data.get("findings") or [])
+            assessments = []
+            deficiencies = []
+            for f in section_findings:
+                if not isinstance(f, dict):
+                    continue
+                assessment = str(f.get("assessment") or "").strip()
+                if assessment and assessment not in assessments:
+                    assessments.append(assessment)
+                category = f.get("category")
+                if category and category != "OK":
+                    deficiencies.append(category)
+                elif category == "OK" and not assessment and f.get("description"):
+                    assessments.append(str(f["description"]).strip())
+            summary_parts = []
+            if assessments:
+                summary_parts.append(" ".join(assessments))
+            if deficiencies:
+                summary_parts.append(f"Feststellungskategorien: {', '.join(deficiencies)}")
+            elif summary_parts:
+                summary_parts.append("Feststellungskategorie: OK")
+            if summary_parts:
+                lines.append(f"- Kapitel {sub_no} ({section_key}): {' | '.join(summary_parts)}")
+        return "\n".join(lines) if lines else "Keine Feststellungen in den zugehörigen Abschnitten."
 
     async def run(self, force_overwrite: bool = False) -> dict:
         """Executes the dynamically generated plan for Chapter 3."""
@@ -457,8 +541,12 @@ class Chapter3Runner:
                 aggregated_results.update(res)
 
         if summary_tasks:
-            findings_text = self._get_findings_from_results(processed_results)
-            summary_coroutines = [self._process_summary_subchapter(task, findings_text) for task in summary_tasks]
+            summary_coroutines = [
+                self._process_summary_subchapter(
+                    task, self._get_scoped_summary_input(task["key"], aggregated_results, processed_results)
+                )
+                for task in summary_tasks
+            ]
             for res in await gather_resilient(*summary_coroutines, context="Chapter-3: summaries"): aggregated_results.update(res)
 
         logging.info(f"Successfully aggregated results for all of stage {self.STAGE_NAME}")

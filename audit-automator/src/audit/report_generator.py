@@ -4,7 +4,7 @@ import json
 import asyncio
 from google.cloud.exceptions import NotFound
 from jsonschema import validate, ValidationError, SchemaError
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime
 
 from src.assets_loader import load_asset_json
@@ -12,6 +12,15 @@ from src.config import AppConfig
 from src.clients.gcs_client import GcsClient
 from src.constants import ALL_FINDINGS_PATH, RESULTS_BASE, STAGE_RESULTS_PATH, REPORT_SCHEMA_PATH
 from src.audit.staleness import stale_inputs
+from src.audit.finding_sources import CHAPTER_3_SUMMARY_SCOPES
+from src.audit.report_references import (
+    attach_summary_references,
+    centralize_findings,
+    fallback_assessment,
+    normalized,
+    reference_text,
+    validate_report_references,
+)
 
 class ReportGenerator:
     """Assembles the final audit report from individual stage stubs."""
@@ -20,9 +29,44 @@ class ReportGenerator:
     # The AUDIT_TYPE value of a (re-)certification audit; the same name keys Chapter4Runner.BAUSTEIN_SECTIONS.
     CERTIFICATION_AUDIT_TYPE = "Zertifizierungsaudit"
 
+    CHAPTER_3_KEY_TO_PATH = {
+        "aktualitaetDerReferenzdokumente": "bsiAuditReport.dokumentenpruefung.aktualitaetDerReferenzdokumente",
+        "sicherheitsleitlinieUndRichtlinienInA0": "bsiAuditReport.dokumentenpruefung.sicherheitsleitlinieUndRichtlinienInA0",
+        "definitionDesInformationsverbundes": "bsiAuditReport.dokumentenpruefung.strukturanalyseA1.definitionDesInformationsverbundes",
+        "bereinigterNetzplan": "bsiAuditReport.dokumentenpruefung.strukturanalyseA1.bereinigterNetzplan",
+        "listeDerGeschaeftsprozesse": "bsiAuditReport.dokumentenpruefung.strukturanalyseA1.listeDerGeschaeftsprozesse",
+        "listeDerAnwendungen": "bsiAuditReport.dokumentenpruefung.strukturanalyseA1.listeDerAnwendungen",
+        "listeDerItSysteme": "bsiAuditReport.dokumentenpruefung.strukturanalyseA1.listeDerItSysteme",
+        "listeDerRaeumeGebaeudeStandorte": "bsiAuditReport.dokumentenpruefung.strukturanalyseA1.listeDerRaeumeGebaeudeStandorte",
+        "listeDerKommunikationsverbindungen": "bsiAuditReport.dokumentenpruefung.strukturanalyseA1.listeDerKommunikationsverbindungen",
+        "stichprobenDokuStrukturanalyse": "bsiAuditReport.dokumentenpruefung.strukturanalyseA1.stichprobenDokuStrukturanalyse",
+        "listeDerDienstleister": "bsiAuditReport.dokumentenpruefung.strukturanalyseA1.listeDerDienstleister",
+        "ergebnisDerStrukturanalyse": "bsiAuditReport.dokumentenpruefung.strukturanalyseA1.ergebnisDerStrukturanalyse",
+        "definitionDerSchutzbedarfskategorien": "bsiAuditReport.dokumentenpruefung.schutzbedarfsfeststellungA2.definitionDerSchutzbedarfskategorien",
+        "schutzbedarfGeschaeftsprozesse": "bsiAuditReport.dokumentenpruefung.schutzbedarfsfeststellungA2.schutzbedarfGeschaeftsprozesse",
+        "schutzbedarfAnwendungen": "bsiAuditReport.dokumentenpruefung.schutzbedarfsfeststellungA2.schutzbedarfAnwendungen",
+        "schutzbedarfItSysteme": "bsiAuditReport.dokumentenpruefung.schutzbedarfsfeststellungA2.schutzbedarfItSysteme",
+        "schutzbedarfRaeume": "bsiAuditReport.dokumentenpruefung.schutzbedarfsfeststellungA2.schutzbedarfRaeume",
+        "schutzbedarfKommunikationsverbindungen": "bsiAuditReport.dokumentenpruefung.schutzbedarfsfeststellungA2.schutzbedarfKommunikationsverbindungen",
+        "stichprobenDokuSchutzbedarf": "bsiAuditReport.dokumentenpruefung.schutzbedarfsfeststellungA2.stichprobenDokuSchutzbedarf",
+        "ergebnisDerSchutzbedarfsfeststellung": "bsiAuditReport.dokumentenpruefung.schutzbedarfsfeststellungA2.ergebnisDerSchutzbedarfsfeststellung",
+        "modellierungDesInformationsverbundesA3": "bsiAuditReport.dokumentenpruefung.modellierungDesInformationsverbundesA3",
+        "modellierungsdetails": "bsiAuditReport.dokumentenpruefung.modellierungDesInformationsverbundesA3.modellierungsdetails",
+        "ergebnisDerModellierung": "bsiAuditReport.dokumentenpruefung.modellierungDesInformationsverbundesA3.ergebnisDerModellierung",
+        "detailsZumItGrundschutzCheck": "bsiAuditReport.dokumentenpruefung.itGrundschutzCheckA4.detailsZumItGrundschutzCheck",
+        "benutzerdefinierteBausteine": "bsiAuditReport.dokumentenpruefung.itGrundschutzCheckA4.benutzerdefinierteBausteine",
+        "ergebnisItGrundschutzCheck": "bsiAuditReport.dokumentenpruefung.itGrundschutzCheckA4.ergebnisItGrundschutzCheck",
+        "risikoanalyseA5": "bsiAuditReport.dokumentenpruefung.risikoanalyseA5",
+        "risikoanalyse": "bsiAuditReport.dokumentenpruefung.risikoanalyseA5.risikoanalyse",
+        "realisierungsplanA6": "bsiAuditReport.dokumentenpruefung.realisierungsplanA6",
+        "realisierungsplan": "bsiAuditReport.dokumentenpruefung.realisierungsplanA6.realisierungsplan",
+        "ergebnisDerDokumentenpruefung": "bsiAuditReport.dokumentenpruefung.ergebnisDerDokumentenpruefung",
+    }
+
     def __init__(self, config: AppConfig, gcs_client: GcsClient):
         self.config = config
         self.gcs_client = gcs_client
+        self._finding_index: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
         logging.info("Report Generator initialized.")
 
     def _set_value_by_path(self, report: Dict, path: str, value: Any):
@@ -137,7 +181,9 @@ class ReportGenerator:
                 self._populate_report(report, stage_name, stage_data)
         
         # Populate the final aggregated findings last.
-        self._populate_chapter_7_findings(report)
+        all_findings = self._load_all_findings()
+        self._finding_index = self._index_findings(all_findings)
+        self._populate_chapter_7_findings(report, all_findings)
 
         # Fast structural gate, then full JSON Schema validation (see the two
         # helpers below). Either failing means the report is not saved.
@@ -147,6 +193,9 @@ class ReportGenerator:
         if not self._validate_report_against_schema(report):
             logging.error("CRITICAL: Assembled report failed schema validation. Report will not be saved.")
             return
+        expected_refs = self._bind_provenance_references(report)
+        centralize_findings(report)
+        validate_report_references(report, expected_section_refs=expected_refs)
         logging.info("Final report passed structural and schema validation.")
 
         today = datetime.now()
@@ -201,40 +250,7 @@ class ReportGenerator:
 
     def _populate_chapter_3(self, report: dict, stage_data: dict) -> None:
         """Populates Chapter 3 (Dokumentenprüfung) content into the report."""
-        base_path = "bsiAuditReport.dokumentenpruefung"
-        key_to_path_map = {
-            "aktualitaetDerReferenzdokumente": f"{base_path}.aktualitaetDerReferenzdokumente",
-            "sicherheitsleitlinieUndRichtlinienInA0": f"{base_path}.sicherheitsleitlinieUndRichtlinienInA0",
-            "definitionDesInformationsverbundes": f"{base_path}.strukturanalyseA1.definitionDesInformationsverbundes",
-            "bereinigterNetzplan": f"{base_path}.strukturanalyseA1.bereinigterNetzplan",
-            "listeDerGeschaeftsprozesse": f"{base_path}.strukturanalyseA1.listeDerGeschaeftsprozesse",
-            "listeDerAnwendungen": f"{base_path}.strukturanalyseA1.listeDerAnwendungen",
-            "listeDerItSysteme": f"{base_path}.strukturanalyseA1.listeDerItSysteme",
-            "listeDerRaeumeGebaeudeStandorte": f"{base_path}.strukturanalyseA1.listeDerRaeumeGebaeudeStandorte",
-            "listeDerKommunikationsverbindungen": f"{base_path}.strukturanalyseA1.listeDerKommunikationsverbindungen",
-            "stichprobenDokuStrukturanalyse": f"{base_path}.strukturanalyseA1.stichprobenDokuStrukturanalyse",
-            "listeDerDienstleister": f"{base_path}.strukturanalyseA1.listeDerDienstleister",
-            "ergebnisDerStrukturanalyse": f"{base_path}.strukturanalyseA1.ergebnisDerStrukturanalyse",
-            "definitionDerSchutzbedarfskategorien": f"{base_path}.schutzbedarfsfeststellungA2.definitionDerSchutzbedarfskategorien",
-            "schutzbedarfGeschaeftsprozesse": f"{base_path}.schutzbedarfsfeststellungA2.schutzbedarfGeschaeftsprozesse",
-            "schutzbedarfAnwendungen": f"{base_path}.schutzbedarfsfeststellungA2.schutzbedarfAnwendungen",
-            "schutzbedarfItSysteme": f"{base_path}.schutzbedarfsfeststellungA2.schutzbedarfItSysteme",
-            "schutzbedarfRaeume": f"{base_path}.schutzbedarfsfeststellungA2.schutzbedarfRaeume",
-            "schutzbedarfKommunikationsverbindungen": f"{base_path}.schutzbedarfsfeststellungA2.schutzbedarfKommunikationsverbindungen",
-            "stichprobenDokuSchutzbedarf": f"{base_path}.schutzbedarfsfeststellungA2.stichprobenDokuSchutzbedarf",
-            "ergebnisDerSchutzbedarfsfeststellung": f"{base_path}.schutzbedarfsfeststellungA2.ergebnisDerSchutzbedarfsfeststellung",
-            "modellierungDesInformationsverbundesA3": f"{base_path}.modellierungDesInformationsverbundesA3",
-            "modellierungsdetails": f"{base_path}.modellierungDesInformationsverbundesA3.modellierungsdetails",
-            "ergebnisDerModellierung": f"{base_path}.modellierungDesInformationsverbundesA3.ergebnisDerModellierung",
-            "detailsZumItGrundschutzCheck": f"{base_path}.itGrundschutzCheckA4.detailsZumItGrundschutzCheck",
-            "benutzerdefinierteBausteine": f"{base_path}.itGrundschutzCheckA4.benutzerdefinierteBausteine",
-            "ergebnisItGrundschutzCheck": f"{base_path}.itGrundschutzCheckA4.ergebnisItGrundschutzCheck",
-            "risikoanalyseA5": f"{base_path}.risikoanalyseA5",
-            "risikoanalyse": f"{base_path}.risikoanalyseA5.risikoanalyse",
-            "realisierungsplanA6": f"{base_path}.realisierungsplanA6",
-            "realisierungsplan": f"{base_path}.realisierungsplanA6.realisierungsplan",
-            "ergebnisDerDokumentenpruefung": f"{base_path}.ergebnisDerDokumentenpruefung",
-        }
+        key_to_path_map = self.CHAPTER_3_KEY_TO_PATH
 
         for subchapter_key, result in stage_data.items():
             if not isinstance(result, dict): continue
@@ -269,6 +285,16 @@ class ReportGenerator:
             finding_list = self._ensure_list_path_exists(report, f"{target_path}.content", min_length=0)
             if finding_list:
                 self._write_finding_items(finding_list, texts)
+                structured = []
+                if isinstance(result.get("finding"), dict):
+                    structured.append(result["finding"])
+                structured.extend(f for f in result.get("findings") or [] if isinstance(f, dict))
+                for item, finding in zip((i for i in finding_list if i.get("type") == "finding"), structured):
+                    if finding.get("assessment"):
+                        if finding.get("category") == "OK":
+                            item["findingText"] = finding["assessment"]
+                        else:
+                            item["assessment"] = finding["assessment"]
 
         if "answers" in result:
             answers = result.get("answers", [])
@@ -279,6 +305,95 @@ class ReportGenerator:
                     if item.get("type") == "question":
                         if answer_idx < len(answers):
                             item["answer"] = answers[answer_idx]; answer_idx += 1
+
+    def _load_all_findings(self) -> Optional[List[Dict[str, Any]]]:
+        """Reads the central findings file if present."""
+        try:
+            return self.gcs_client.read_json(ALL_FINDINGS_PATH)
+        except NotFound:
+            logging.warning("Central findings file not found. Chapter 7.2 will be empty.")
+            return None
+
+    @staticmethod
+    def _index_findings(all_findings: Optional[List[Dict[str, Any]]]) -> Dict[Tuple[str, str], List[Dict[str, Any]]]:
+        index: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        for finding in all_findings or []:
+            if isinstance(finding, dict) and finding.get("stage") and "source_key" in finding and finding.get("id"):
+                index.setdefault((str(finding["stage"]), str(finding["source_key"])), []).append(finding)
+        return index
+
+    def _bind_provenance_references(self, report: Dict[str, Any]) -> Dict[str, List[str]]:
+        """Bind Chapter 7 IDs deterministically to originating sections and summary Vota
+        whenever `(stage, source_key)` provenance is recorded in `all_findings.json`."""
+        expected: Dict[str, List[str]] = {}
+        finding_index = getattr(self, "_finding_index", None) or {}
+        if not finding_index:
+            return expected
+
+        section_Bindings = [
+            *(("Chapter-3", key, path) for key, path in self.CHAPTER_3_KEY_TO_PATH.items() if key not in CHAPTER_3_SUMMARY_SCOPES),
+            ("Chapter-5", "risikoanalyseA5.zusammenfassungDerRisikoanalyse", "bsiAuditReport.vorOrtAudit.risikoanalyseA5.zusammenfassungDerRisikoanalyse"),
+        ]
+        for stage_name, src_key, target_path in section_Bindings:
+            stored = list(finding_index.get((stage_name, src_key), []))
+            if not stored:
+                continue
+            content = self._ensure_list_path_exists(report, f"{target_path}.content", min_length=0)
+            finding_items = [i for i in content if isinstance(i, dict) and i.get("type") == "finding"]
+            if not finding_items:
+                # Sections without a Feststellung slot (e.g. 3.4.7) surface their IDs in the enclosing summary.
+                continue
+            bound_ids: List[str] = []
+            remaining = list(stored)
+            for item in finding_items:
+                text = str(item.get("findingText") or "")
+                if not text.startswith("[") or text.startswith("[OK]"):
+                    continue
+                cat, _, desc = text[1:].partition("]")
+                cat, desc = cat.strip(), desc.strip()
+                match_idx = next(
+                    (idx for idx, s in enumerate(remaining)
+                     if s.get("category") == cat and normalized(s.get("description", "")) == normalized(desc)),
+                    None,
+                )
+                if match_idx is None:
+                    continue
+                matched = remaining.pop(match_idx)
+                fid = str(matched["id"])
+                assessment = item.pop("assessment", "") or fallback_assessment(content)
+                item["findingReferences"] = [fid]
+                item["findingText"] = " ".join(filter(None, (assessment, reference_text([fid]))))
+                bound_ids.append(fid)
+            if bound_ids:
+                expected[target_path] = bound_ids
+
+        # Bind summary Vota (Chapter 3 summaries + Chapter 5.6.3) to all IDs in their subtree.
+        summary_bindings: List[Tuple[str, List[Tuple[str, str]]]] = [
+            *(
+                (self.CHAPTER_3_KEY_TO_PATH[summary_key], [("Chapter-3", k) for k in scoped_keys])
+                for summary_key, scoped_keys in CHAPTER_3_SUMMARY_SCOPES.items()
+            ),
+            (
+                "bsiAuditReport.vorOrtAudit.risikoanalyseA5.ergebnisDerRisikoanalyse",
+                [("Chapter-5", "risikoanalyseA5.zusammenfassungDerRisikoanalyse")],
+            ),
+        ]
+        for summary_path, sources in summary_bindings:
+            scoped_ids: List[str] = []
+            for src in sources:
+                for entry in finding_index.get(src, []):
+                    fid = str(entry.get("id") or "")
+                    if fid and fid not in scoped_ids:
+                        scoped_ids.append(fid)
+            if not scoped_ids:
+                continue
+            content = self._ensure_list_path_exists(report, f"{summary_path}.content", min_length=0)
+            prose_item = next((i for i in content if isinstance(i, dict) and i.get("type") == "prose" and str(i.get("text") or "").strip()), None)
+            if prose_item is not None:
+                attach_summary_references(prose_item, scoped_ids)
+                expected[summary_path] = list(prose_item.get("findingReferences") or [])
+
+        return expected
 
     @staticmethod
     def _finding_text(finding: Dict[str, Any]) -> str:
@@ -302,16 +417,15 @@ class ReportGenerator:
             items.append(item)
         content_list[slot:slot + 1] = items
 
-    def _populate_chapter_7_findings(self, report: dict) -> None:
+    def _populate_chapter_7_findings(self, report: dict, all_findings: Optional[List[Dict[str, Any]]] = None) -> None:
         """
         Populates the findings tables in Chapter 7.2 from the central findings file,
         ensuring the findings are sorted numerically by their ID.
         """
         logging.info("Populating Chapter 7.2 with collected findings...")
-        try:
-            all_findings = self.gcs_client.read_json(ALL_FINDINGS_PATH)
-        except NotFound:
-            logging.warning("Central findings file not found. Chapter 7.2 will be empty.")
+        if all_findings is None:
+            all_findings = self._load_all_findings()
+        if all_findings is None:
             return
 
         # Use clean local lists for collection
@@ -413,6 +527,16 @@ class ReportGenerator:
                     report, "bsiAuditReport.vorOrtAudit.risikoanalyseA5.zusammenfassungDerRisikoanalyse",
                     data["zusammenfassungDerRisikoanalyse"],
                 )
+            ergebnis = data.get("ergebnisDerRisikoanalyse")
+            if isinstance(ergebnis, dict) and "votum" in ergebnis:
+                content = self._ensure_list_path_exists(
+                    report, "bsiAuditReport.vorOrtAudit.risikoanalyseA5.ergebnisDerRisikoanalyse.content",
+                    min_length=0,
+                )
+                for item in content:
+                    if item.get("type") == "prose":
+                        item["text"] = ergebnis["votum"]
+                        break
 
     def _populate_chapter_7(self, report: dict, stage_data: dict) -> None:
         """Populates Chapter 7 (Anhang) content into the report."""

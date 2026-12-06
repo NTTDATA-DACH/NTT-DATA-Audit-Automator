@@ -2,7 +2,7 @@
 import asyncio
 import logging
 import json
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
 
 from src.config import AppConfig
 from src.clients.gcs_client import GcsClient
@@ -17,7 +17,9 @@ from .gs_extraction.document_processor import DocumentProcessor
 from .gs_extraction.block_grouper import BlockGrouper
 from .gs_extraction.ai_refiner import AiRefiner
 from .gs_extraction.data_processor import DataProcessor
-from .gs_extraction.sheet_parser import SHEET_PARSER_VERSION, parse_grundschutz_check, reconcile_zielobjekte
+from .gs_extraction.sheet_parser import (
+    SHEET_PARSER_VERSION, mapping_from_anforderungen, parse_grundschutz_check, reconcile_zielobjekte,
+)
 
 
 class GrundschutzCheckExtractionRunner:
@@ -92,12 +94,28 @@ class GrundschutzCheckExtractionRunner:
     def _stored_parser_version(self) -> Optional[int]:
         return self.stored_parser_version(self.gcs_client)
 
+    async def _merge_sheet_mapping(self, system_map: Dict[str, Any], anforderungen: List[Dict[str, Any]]) -> None:
+        """Add the Baustein-to-Zielobjekt pairs of the parsed check to the system map and save it."""
+        mapping = system_map.setdefault("baustein_to_zielobjekt_mapping", {})
+        added = 0
+        for baustein, kuerzel_list in mapping_from_anforderungen(anforderungen).items():
+            targets = mapping.setdefault(baustein, [])
+            for kuerzel in kuerzel_list:
+                if kuerzel not in targets:
+                    targets.append(kuerzel)
+                    added += 1
+        if added:
+            await self.gcs_client.write_json_async(system_map, GROUND_TRUTH_MAP_PATH)
+            logging.info(f"Added {added} Baustein-to-Zielobjekt pair(s) from the Grundschutz-Check to the system structure map.")
+
     async def _extract_from_sheet(self, blob_name: str, system_map: Dict[str, Any], force_overwrite: bool) -> None:
         """Parse the spreadsheet into the same file the AI refiner would write."""
         if not force_overwrite and self.gcs_client.blob_exists(EXTRACTED_CHECK_DATA_PATH):
             stored_version = self._stored_parser_version()
             if stored_version == SHEET_PARSER_VERSION:
                 logging.info("Final extracted check results file exists. Skipping spreadsheet parse.")
+                stored = await asyncio.to_thread(self.gcs_client.read_json, EXTRACTED_CHECK_DATA_PATH)
+                await self._merge_sheet_mapping(system_map, stored.get("anforderungen") or [])
                 return
             logging.info(
                 f"Extracted check results exist but were written by sheet parser version {stored_version}; "
@@ -124,6 +142,7 @@ class GrundschutzCheckExtractionRunner:
                 f"Deduplication removed {len(anforderungen) - len(deduplicated)} of {len(anforderungen)} parsed "
                 f"requirements: Zielobjekt identities collided. Check the Kürzel of '{blob_name}'."
             )
+        await self._merge_sheet_mapping(system_map, deduplicated)
         final_output = {
             "anforderungen": deduplicated,
             # The Zielobjekte of the check with the document's spellings as aliases, so later

@@ -1,29 +1,44 @@
 {
-    "$schema": "http://json-schema.org/draft-07/schema#",
-    "title": "Generic Summary Votum Response",
-    "description": "A schema for a summary section that provides a final verdict ('Votum') and a structured finding.",
-    "type": "object",
-    "properties": {
-      "votum": {
-        "type": "string",
-        "description": "The summary verdict or assessment for the entire section."
-      },
-      "finding": {
-        "type": "object",
-        "description": "A single, overarching finding for the entire summarized section. Set to 'OK' if the overall status is compliant.",
-        "properties": {
-          "category": {
-            "type": "string",
-            "description": "The overall category for the summary: 'AG' (Minor Deviation), 'AS' (Major Deviation), 'E' (Recommendation), or 'OK'.",
-            "enum": ["AG", "AS", "E", "OK"]
-          },
-          "description": {
-            "type": "string",
-            "description": "A clear, concise description of the overall finding for the section."
-          }
-        },
-        "required": ["category", "description"]
-      }
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Generic Summary Votum Response",
+  "description": "A schema for a summary section that provides a final verdict ('Votum') and a structured finding.",
+  "type": "object",
+  "properties": {
+    "votum": {
+      "type": "string",
+      "description": "The summary verdict or assessment for the entire section."
     },
-    "required": ["votum", "finding"]
-  }
+    "finding": {
+      "type": "object",
+      "description": "A single, overarching finding for the entire summarized section. Set to 'OK' if the overall status is compliant.",
+      "properties": {
+        "category": {
+          "type": "string",
+          "description": "The overall category for the summary: 'AG' (Minor Deviation), 'AS' (Major Deviation), 'E' (Recommendation), or 'OK'.",
+          "enum": [
+            "AG",
+            "AS",
+            "E",
+            "OK"
+          ]
+        },
+        "description": {
+          "type": "string",
+          "description": "A clear, concise description of the overall finding for the section."
+        },
+        "assessment": {
+          "type": "string",
+          "description": "Concise, natural German assessment of the section: positive results only where evidenced; distinguish proven deviations from insufficient evidence. Do not repeat detailed deficiencies or remedies; retain those with evidence in description exclusively for Chapter 7."
+        }
+      },
+      "required": [
+        "category",
+        "description"
+      ]
+    }
+  },
+  "required": [
+    "votum",
+    "finding"
+  ]
+}

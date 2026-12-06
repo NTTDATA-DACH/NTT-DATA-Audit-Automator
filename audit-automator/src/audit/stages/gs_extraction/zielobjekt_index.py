@@ -10,7 +10,9 @@ those objects the canonical Kürzel "<Kürzel> <Name>" and keeps the original sp
 aliases. This index resolves any of the spellings (Kürzel, name, alias) to the canonical
 Kürzel; an ambiguous spelling resolves to every candidate, never to a guess.
 """
-from typing import Any, Dict, Iterable, List, Mapping, Set
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set
+
+from src.constants import INFORMATIONSVERBUND_KUERZEL
 
 
 def normalize_key(text: Any) -> str:
@@ -77,3 +79,39 @@ def zielobjekte_from_anforderungen(anforderungen: Iterable[Mapping[str, Any]]) -
         if kuerzel and (kuerzel, name) not in seen:
             seen[(kuerzel, name)] = {"kuerzel": kuerzel, "name": name}
     return list(seen.values())
+
+
+_SYSTEM_LAYERS = frozenset({"APP", "SYS", "IND", "NET", "INF"})
+
+
+def verbund_kuerzel_candidates(
+    index: ZielobjektIndex, ground_truth_map: Optional[Mapping[str, Any]]
+) -> Set[str]:
+    """Canonical Kürzel the fixed 'Informationsverbund' token may refer to in the check data.
+
+    Spreadsheet parses store the Informationsverbund under INFORMATIONSVERBUND_KUERZEL directly;
+    the PDF path keeps the A.1 Kürzel/name (e.g. 'IV-01' / 'Musterverbund'). Both Stage 3's
+    coverage check and Stage 5's checklist lookup resolve through this helper so process-layer
+    Bausteine find the customer's answers without blindly trusting zielobjekte[0] when it is an
+    unrelated target object.
+    """
+    candidates = set(index.resolve(INFORMATIONSVERBUND_KUERZEL))
+    if candidates or not ground_truth_map:
+        return candidates
+
+    verbund_name = str(ground_truth_map.get("informationsverbund_name") or "").strip()
+    if verbund_name:
+        candidates |= index.resolve(verbund_name)
+    if candidates:
+        return candidates
+
+    zielobjekte = [z for z in (ground_truth_map.get("zielobjekte") or []) if isinstance(z, Mapping)]
+    for z in zielobjekte:
+        kuerzel = str(z.get("kuerzel") or "").strip()
+        name = str(z.get("name") or "").strip()
+        k_norm, n_norm = normalize_key(kuerzel), normalize_key(name)
+        if ("informationsverbund" in n_norm or "gesamtverbund" in n_norm
+                or k_norm == "iv" or k_norm.startswith(("iv-", "iv_"))):
+            candidates |= index.resolve(kuerzel) | index.resolve(name)
+    return candidates
+
