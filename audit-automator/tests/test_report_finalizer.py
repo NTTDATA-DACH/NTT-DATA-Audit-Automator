@@ -728,12 +728,23 @@ SAMMEL = (
 )
 TEILBEFUNDE = [
     {"beschreibung": "In der Strukturanalyse A.1 fehlt der Server SRV-01 in Tabelle 4.2.",
-     "korrektur": "SRV-01 in Tabelle 4.2 der A.1 nachtragen."},
+     "korrektur": "SRV-01 in Tabelle 4.2 der A.1 nachtragen.", "kategorie": "E"},
     {"beschreibung": "Für die Anwendung APP-07 ist in der A.1 kein Verantwortlicher eingetragen.",
-     "korrektur": "Den Verantwortlichen für APP-07 in der A.1 ergänzen."},
+     "korrektur": "Den Verantwortlichen für APP-07 in der A.1 ergänzen.", "kategorie": "E"},
     {"beschreibung": "Der Raum R-12 ist in der A.1 dem Standort Musterstadt statt Beispielhausen zugeordnet (BSI-Standard 200-2, Kapitel 8.1).",
-     "korrektur": "Die Standortzuordnung von R-12 in der A.1 berichtigen."},
+     "korrektur": "Die Standortzuordnung von R-12 in der A.1 berichtigen.", "kategorie": "E"},
 ]
+
+
+class _ScriptedAi(_FakeAi):
+    """Answers the first call with the first response, the second pass with the second."""
+    def __init__(self, *responses):
+        super().__init__(responses[0])
+        self.responses = list(responses)
+
+    async def generate_checked_json_response(self, prompt, json_schema, gcs_uris=None, request_context_log="", **kw):
+        self.response = self.responses[min(self.calls, len(self.responses) - 1)]
+        return await super().generate_checked_json_response(prompt, json_schema, gcs_uris, request_context_log, **kw)
 
 
 def _sammel_report():
@@ -760,8 +771,8 @@ def _split_response(teilbefunde=None, konfidenz=0.95, ag="AG-194"):
     }]}
 
 
-def _finalize_split(report, response, apply=True):
-    finalizer = ReportFinalizer(_Config(), _FakeGcs(), _FakeAi(response), apply_ag_split=apply)
+def _finalize_split(report, response, apply=True, ai=None):
+    finalizer = ReportFinalizer(_Config(), _FakeGcs(), ai or _FakeAi(response), apply_ag_split=apply)
     return asyncio.run(finalizer.finalize(report))
 
 
@@ -769,19 +780,23 @@ def _split_decision(log):
     return next(d for d in log["decisions"] if d["art"] == "ag_aufteilung")
 
 
-def test_collective_ag_is_only_proposed_for_splitting_until_the_auditor_approves():
+def test_split_is_only_a_proposal_when_the_stage_is_told_so():
     out, log = _finalize_split(_sammel_report(), _split_response(), apply=False)
     assert SAMMEL in [r["Beschreibung der Abweichung"] for r in _rows(out, "geringfuegigeAbweichungen")]
     assert [r["Nummer"] for r in _rows(out, "empfehlungen")] == ["E-01", "E-02"]
     decision = _split_decision(log)
-    assert decision["status"].startswith("manuell pruefen: Aufteilung in 3 Empfehlungen vorgeschlagen")
+    assert decision["status"] == (
+        "manuell pruefen: Aufteilung nur vorgeschlagen (--propose-ag-split): AG in 3 Empfehlungen aufgeteilt"
+    )
     assert decision["teilbefunde"] == TEILBEFUNDE
     assert log["counts"]["ag_splits_proposed"] == 1 and log["counts"]["ag_splits_applied"] == 0
     assert log["ag_split_applied"] is False
 
 
-def test_approved_split_turns_a_collective_ag_into_tracked_recommendations():
-    out, log = _finalize_split(_sammel_report(), _split_response())
+def test_collective_ag_of_small_teilbefunde_becomes_tracked_recommendations():
+    ai = _FakeAi(_split_response())
+    out, log = _finalize_split(_sammel_report(), None, ai=ai)
+    assert ai.calls == 2 and log["second_pass_source"] == "modell"   # rows changed: grouped once more
     ag_numbers = [r["Nummer"] for r in _rows(out, "geringfuegigeAbweichungen")]
     # AG-194 became AG-104 in the numbering and is gone; no other AG takes that number.
     assert "AG-104" not in ag_numbers and SAMMEL not in json.dumps(out, ensure_ascii=False)
@@ -805,7 +820,7 @@ def test_approved_split_turns_a_collective_ag_into_tracked_recommendations():
     assert "Abweichungen: siehe Kapitel 7.2 (AG-102). Empfehlungen: siehe Kapitel 7.2 (E-03, E-04, E-05)." in votum["text"]
     # Grundsatz 5: with only recommendations left, the section's single question is answered Ja.
     assert a1["listeDerItSysteme"]["content"][0]["answer"] is True
-    assert log["ag_aufteilungen"] == [{"quelle": "AG-104", "empfehlungen": ["E-03", "E-04", "E-05"]}]
+    assert log["ag_aufteilungen"] == [{"quelle": "AG-104", "ag_bleibt": False, "empfehlungen": ["E-03", "E-04", "E-05"]}]
     assert _split_decision(log)["status"] == "angewendet (AG -> 3 E; Aufteilung)"
     assert log["counts"]["recommendations_from_splits"] == 3
     assert rf.ReportGenerator._validate_report_against_schema(out)
@@ -822,9 +837,11 @@ def test_number_of_a_split_ag_is_never_given_to_another_finding_on_a_rerun():
     assert again == snapshot
 
 
-def test_more_than_seven_teilbefunde_stay_one_collective_ag():
+def test_many_small_teilbefunde_make_a_deviation_and_the_ag_stays():
+    """More than seven small things are an AG, however small each one is."""
     parts = [
-        {"beschreibung": f"In Tabelle 4.{n} der A.1 fehlt das Zielobjekt SRV-{n:02d}.", "korrektur": f"SRV-{n:02d} in Tabelle 4.{n} nachtragen."}
+        {"beschreibung": f"In Tabelle 4.{n} der A.1 fehlt das Zielobjekt SRV-{n:02d}.",
+         "korrektur": f"SRV-{n:02d} in Tabelle 4.{n} nachtragen.", "kategorie": "E"}
         for n in range(1, 9)
     ]
     out, log = _finalize_split(_sammel_report(), _split_response(parts))
@@ -837,6 +854,7 @@ def test_more_than_seven_teilbefunde_stay_one_collective_ag():
     (lambda parts: parts[:2], "Belege der AG fehlen in den Teilbefunden (200-2, 8.1, r-12)"),
     (lambda parts: parts[:2] + [dict(parts[2], korrektur="R-12 und R-13 berichtigen.")], "Belege, die nicht in der AG stehen (r-13)"),
     (lambda parts: parts[:2] + [dict(parts[2], korrektur="")], "Teilbefund ohne Sachverhalt oder ohne Korrekturmaßnahme"),
+    (lambda parts: parts[:2] + [dict(parts[2], kategorie="")], "Teilbefund ohne Einstufung"),
     (lambda parts: parts[:1], "weniger als zwei Teilbefunde"),
 ])
 def test_split_that_loses_or_invents_evidence_is_not_carried_out(mutate, expected):
@@ -862,8 +880,8 @@ def test_only_deviations_of_the_current_audit_are_split(ag):
 
 def test_ag_that_a_duplicate_group_points_to_is_not_split():
     response = _split_response(ag="AG-191", teilbefunde=[
-        {"beschreibung": "Der Netzplan ist nicht mit der Strukturanalyse synchronisiert.", "korrektur": "Netzplan abgleichen."},
-        {"beschreibung": "NET-07 ist doppelt vergeben.", "korrektur": "NET-07 eindeutig vergeben."},
+        {"beschreibung": "Der Netzplan ist nicht mit der Strukturanalyse synchronisiert.", "korrektur": "Netzplan abgleichen.", "kategorie": "E"},
+        {"beschreibung": "NET-07 ist doppelt vergeben.", "korrektur": "NET-07 eindeutig vergeben.", "kategorie": "E"},
     ])
     response["gruppen"] = [{
         "art": "duplikat", "ids": ["AG-85", "AG-191"], "behalten": "AG-191", "konfidenz": 0.95,
@@ -880,7 +898,8 @@ def test_split_prompt_and_schema_agree_with_the_code():
     assert "ag_aufteilungen" in schema["required"]
     split = schema["properties"]["ag_aufteilungen"]["items"]
     assert set(split["required"]) == {"id", "teilbefunde", "begruendung", "konfidenz"}
-    assert set(split["properties"]["teilbefunde"]["items"]["required"]) == {"beschreibung", "korrektur"}
+    assert set(split["properties"]["teilbefunde"]["items"]["required"]) == {"beschreibung", "korrektur", "kategorie"}
+    assert "Viele kleine Mängel ergeben eine Abweichung" in cfg["ag_aufteilung"]
     _, _, _, ai = _finalize(_report(), NO_GROUPS)
     assert "Dritte Aufgabe (ag_aufteilungen)" in ai.last_prompt
 
@@ -901,3 +920,66 @@ def test_counts_and_ranges_the_stage_cannot_rewrite_are_reported_for_a_look():
     warnings = log["reference_warnings"]
     assert any("'zwei geringfügige Abweichungen'" in w and "ergebnisDerStrukturanalyse" in w for w in warnings)
     assert any("Range of findings 'AG-190 bis AG-194'" in w for w in warnings)
+
+
+def _graded(*kategorien):
+    return [dict(part, kategorie=kategorie) for part, kategorie in zip(copy.deepcopy(TEILBEFUNDE), kategorien)]
+
+
+def test_major_teilbefund_stays_the_ag_and_only_the_small_ones_become_recommendations():
+    """Grundsatz 4b holds for what matters: the AG keeps its number and its major Teilbefund."""
+    out, log = _finalize_split(_sammel_report(), _split_response(_graded("E", "E", "AG")))
+    ag = {r["Nummer"]: r for r in _rows(out, "geringfuegigeAbweichungen")}
+    assert ag["AG-104"]["Beschreibung der Abweichung"] == (
+        "Der Raum R-12 ist in der A.1 dem Standort Musterstadt statt Beispielhausen zugeordnet "
+        "(BSI-Standard 200-2, Kapitel 8.1). Korrektur: Die Standortzuordnung von R-12 in der A.1 berichtigen."
+    )
+    new = [r for r in _rows(out, "empfehlungen") if r.get("source_finding_id")]
+    assert [(r["Nummer"], r["source_finding_id"]) for r in new] == [("E-03", "AG-104"), ("E-04", "AG-104")]
+    a1 = out["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]
+    item = a1["listeDerItSysteme"]["content"][1]
+    assert item["findingReferences"] == ["AG-104", "E-03", "E-04"]
+    assert item["findingText"] == (
+        "Die Liste der IT-Systeme liegt vor. Abweichungen: siehe Kapitel 7.2 (AG-104). "
+        "Empfehlungen: siehe Kapitel 7.2 (E-03, E-04)."
+    )
+    assert a1["listeDerItSysteme"]["content"][0]["answer"] is False   # a deviation is left
+    assert _split_decision(log)["status"] == "angewendet (AG bleibt; 2 E abgespalten)"
+    assert log["ag_aufteilungen"] == [{"quelle": "AG-104", "ag_bleibt": True, "empfehlungen": ["E-03", "E-04"]}]
+    snapshot = copy.deepcopy(out)
+    again, _ = _finalize_split(out, NO_GROUPS)
+    assert again == snapshot
+
+
+def test_ag_whose_teilbefunde_are_all_major_is_left_as_it_is():
+    out, log = _finalize_split(_sammel_report(), _split_response(_graded("AG", "AG", "AG")))
+    assert SAMMEL in [r["Beschreibung der Abweichung"] for r in _rows(out, "geringfuegigeAbweichungen")]
+    assert _split_decision(log)["status"].startswith("unveraendert: alle 3 Teilbefunde sind für sich wesentlich")
+    assert log["counts"]["ag_kept_collective"] == 1 and log["second_pass_source"] is None
+
+
+def test_split_recommendations_that_add_up_to_more_than_seven_are_an_ag_again():
+    """Many E constitute an AG, also when some of them only came out of a split."""
+    report = _sammel_report()
+    current = _recommendations(report, 5)                      # five recommendations of the current audit
+    members = current + ["AG-194/T1", "AG-194/T2", "AG-194/T3"]  # plus the three split off the AG: eight
+    second = {"gruppen": [{
+        "art": "ag_zusammenfassung", "ids": members, "behalten": current[0], "konfidenz": 0.97,
+        "zusammenfassung": "Die Strukturanalyse A.1 ist durchgehend lückenhaft gepflegt.",
+        "begruendung": "Acht Empfehlungen betreffen die Pflege der A.1.",
+    }], "dokumentenpruefung_ids": []}
+    ai = _ScriptedAi(_split_response(), second)
+    out, log = _finalize_split(report, None, ai=ai)
+    assert ai.calls == 2
+    for key in members:
+        assert f'"id": "{key}"' in ai.last_prompt              # the second pass sees the new rows
+    assert '"id": "AG-194"' not in ai.last_prompt
+    summary = [r for r in _rows(out, "geringfuegigeAbweichungen") if "durchgehend lückenhaft" in r["Beschreibung der Abweichung"]]
+    assert len(summary) == 1 and "SRV-01" in summary[0]["Beschreibung der Abweichung"]
+    assert [r["Nummer"] for r in _rows(out, "empfehlungen")] == ["E-01"]
+    item = out["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]["listeDerItSysteme"]["content"]
+    assert item[1]["findingReferences"] == [summary[0]["Nummer"]]
+    assert f"Abweichungen: siehe Kapitel 7.2 ({summary[0]['Nummer']})." in item[1]["findingText"]
+    assert item[0]["answer"] is False
+    assert rf.ReportGenerator._validate_report_against_schema(out)
+

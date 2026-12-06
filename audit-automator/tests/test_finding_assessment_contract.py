@@ -79,6 +79,10 @@ def test_prompts_align_rule_4b_more_than_seven_and_assessment_separation():
     assert "mehr als sieben gleichgerichtete Empfehlungen, die ein strukturelles Problem erkennen lassen, ergeben ein 'AG'" in system
     assert "bis einschließlich sieben gleichgerichteter Punkte auf 'E' zu senken" in checker
     assert "mehr als sieben gleichgerichteten Empfehlungen" in checker
+    # Grundsatz 4b holds for what matters; a small, isolated gap is a recommendation.
+    assert "sind dagegen 'AG', wenn sie wesentlich sind" in system and "auch wenn sie einzeln klein wirken" not in system
+    assert "Kleines bleibt ein 'E'" in system
+    assert "eine einzelne, klar eingegrenzte Lücke oder Unstimmigkeit ist dagegen ein 'E'" in checker
     assert "mehr als sieben Empfehlungen ('E', also mindestens acht)" in ag_group
     assert "Wenn das Schema in 'finding' das Feld 'assessment' unterstützt" in system
     assert "Wiederhole niemals wörtliche Sätze, detaillierte Mängelbeschreibungen" in summary

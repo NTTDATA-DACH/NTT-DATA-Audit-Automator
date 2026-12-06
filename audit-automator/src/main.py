@@ -61,11 +61,11 @@ async def main_async():
     )
 
     parser.add_argument(
-        '--apply-ag-split',
+        '--propose-ag-split',
         action='store_true',
-        help=('With --finalize-report: carry out the proposed split of collective AGs (two to seven '
-              'Teilbefunde) into single recommendations. Re-grading AG to E needs the auditor\'s approval, '
-              'so without this flag the split is only proposed in the finalize log.')
+        help=('With --finalize-report: do not carry out the split of collective AGs (small Teilbefunde '
+              'become single recommendations, the major ones stay the AG); only list each split as a '
+              'proposal in the finalize log.')
     )
     parser.add_argument(
         '--force',
@@ -86,7 +86,7 @@ async def main_async():
 
     if args.finalize_report is not None:
         logging.info("Starting final report stage (duplicates, numbers, references)...")
-        finalizer = ReportFinalizer(config, gcs_client, ai_client, apply_ag_split=args.apply_ag_split)
+        finalizer = ReportFinalizer(config, gcs_client, ai_client, apply_ag_split=not args.propose_ag_split)
         await finalizer.run(args.finalize_report or None)
         return
         

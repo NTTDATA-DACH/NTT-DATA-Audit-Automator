@@ -21,13 +21,16 @@ Deterministic first, the model on the residual:
     document review (A.0 to A.6); those the current audit did not find again are closed,
     since the documents have been reviewed in full;
   * the same call breaks every AG of the current audit into its Teilbefunde (one per
-    corrective action). The count decides by the rule of seven, the mirror of the summary
-    above: more than seven Teilbefunde stay one collective AG, two to seven are split into
-    recommendations that can be tracked one by one. Code checks that no piece of evidence
-    of the AG is lost or invented, keeps the AG's number out of circulation, stores it with
-    each new recommendation and moves every reference. Re-grading AG to E needs the
-    auditor's approval, so the split is only proposed in the log unless the stage runs with
-    `apply_ag_split`.
+    corrective action) and grades each on its own by Grundsatz 4b: an AG only where the
+    Teilbefund is a deviation that matters, an E for a small, isolated gap. Many small
+    things make a deviation, so a collective AG with more than seven Teilbefunde stays as
+    it is. With two to seven, each small Teilbefund becomes a recommendation that can be
+    tracked on its own, and the AG keeps only its major Teilbefunde (or is dissolved when it
+    has none). Code checks that no piece of evidence of the AG is lost or invented, stores
+    the AG's number with each new recommendation and moves every reference;
+  * after a split the rows have changed, so the model groups them once more: the new
+    recommendations may repeat existing ones or, with those, add up to more than seven
+    pointing the same way, which is an AG again.
 """
 import difflib
 import hashlib
@@ -162,13 +165,14 @@ class Finding:
     closed_by: Optional[str] = None     # key of the newer finding this previous one yields to
     refound: bool = False               # a finding of the current audit was folded into this one
     closed_not_refound: bool = False    # document-review finding the current audit did not meet again
-    split_into: List[str] = field(default_factory=list)   # keys of the recommendations a collective AG became
+    split_into: List[str] = field(default_factory=list)   # keys of the recommendations split off a collective AG
+    dissolved: bool = False             # a split AG without a major Teilbefund: only its recommendations remain
     split_from: Optional[str] = None    # key of the collective AG this recommendation came out of
 
     @property
     def dropped(self) -> bool:
-        """No row in the final tables: folded into another finding or split into several."""
-        return self.folded_into is not None or bool(self.split_into)
+        """No row in the final tables: folded into another finding, or split up completely."""
+        return self.folded_into is not None or self.dissolved
 
 
 @dataclass
@@ -330,12 +334,12 @@ class ReportFinalizer:
     """Deduplicates, numbers and cross-references the findings of an assembled report."""
 
     def __init__(self, config: AppConfig, gcs_client: GcsClient, ai_client: AiClient,
-                 apply_ag_split: bool = False):
+                 apply_ag_split: bool = True):
         self.config = config
         self.gcs_client = gcs_client
         self.ai_client = ai_client
-        # False: a split of a collective AG is validated and written to the log as a proposal.
-        # True: the auditor has approved the re-grading AG -> E, the split is carried out.
+        # False (--propose-ag-split): a split of a collective AG is validated and written to the
+        # log as a proposal only; the report keeps the AG.
         self.apply_ag_split = apply_ag_split
         stage_config = load_asset_json(PROMPT_CONFIG_PATH)["stages"][STAGE_NAME]["duplikate"]
         self.prompt_template: str = "\n\n".join(filter(None, (
@@ -487,9 +491,11 @@ class ReportFinalizer:
     def _split_decisions(self, response: Dict[str, Any], findings_by_key: Dict[str, Finding]) -> List[Decision]:
         """The model's Teilbefunde per AG, checked by code before anything is split.
 
-        Rule of seven: more than FINALIZER_RECOMMENDATION_AG_THRESHOLD Teilbefunde stay one
-        collective AG. A split must carry every piece of evidence of the AG (`evidence_tokens`)
-        and must not bring any the AG does not have; each Teilbefund needs its corrective action.
+        Many small things make a deviation: more than FINALIZER_RECOMMENDATION_AG_THRESHOLD
+        Teilbefunde stay one collective AG. So does an AG whose Teilbefunde are all major
+        (Grundsatz 4b); splitting it would re-grade nothing. Otherwise the split must carry
+        every piece of evidence of the AG (`evidence_tokens`) and none the AG does not have,
+        and each Teilbefund needs its corrective action and its own grade.
         """
         decisions: List[Decision] = []
         seen: Set[str] = set()
@@ -507,7 +513,8 @@ class ReportFinalizer:
                 text = " ".join(str(part.get("beschreibung") or "").split())
                 action = " ".join(str(part.get("korrektur") or "").split())
                 if text or action:
-                    parts.append({"beschreibung": text, "korrektur": action})
+                    parts.append({"beschreibung": text, "korrektur": action,
+                                  "kategorie": str(part.get("kategorie") or "").strip().upper()})
             decision = Decision(
                 ids=[key or raw_id], behalten=key or raw_id, konfidenz=confidence,
                 begruendung=str(entry.get("begruendung") or ""), quelle="modell",
@@ -535,6 +542,13 @@ class ReportFinalizer:
                 )
             elif any(not part["beschreibung"] or not part["korrektur"] for part in parts):
                 decision.status = "manuell pruefen: Teilbefund ohne Sachverhalt oder ohne Korrekturmaßnahme"
+            elif any(part["kategorie"] not in ("AG", "E") for part in parts):
+                decision.status = "manuell pruefen: Teilbefund ohne Einstufung (AG oder E)"
+            elif all(part["kategorie"] == "AG" for part in parts):
+                decision.status = (
+                    f"unveraendert: alle {len(parts)} Teilbefunde sind für sich wesentlich (Grundsatz 4b); "
+                    f"die AG bleibt bestehen"
+                )
             elif len(set(texts)) < len(texts):
                 decision.status = "manuell pruefen: Teilbefunde wiederholen sich"
             else:
@@ -548,14 +562,17 @@ class ReportFinalizer:
         return decisions
 
     def _apply_splits(self, decisions: List[Decision], findings: List[Finding],
-                      findings_by_key: Dict[str, Finding]) -> None:
-        """Splits the collective AGs whose decision passed every check, or records the proposal.
+                      findings_by_key: Dict[str, Finding]) -> int:
+        """Splits the collective AGs whose decision passed every check; returns how many.
 
-        Runs after the duplicate groups: an AG a group has already resolved, or one other
-        findings now point to, is left alone, since its references would no longer be clear.
-        The new recommendations join `findings` without a number; `_assign_numbers` gives them
-        the next free ones after all existing recommendations.
+        Each small Teilbefund ('E') becomes a recommendation of its own. The major ones ('AG')
+        stay the deviation: the AG keeps its row and number and now describes only them. An
+        AG without a major Teilbefund is dissolved. Runs after the duplicate groups: an AG a
+        group has already resolved, or one other findings now point to, is left alone, since
+        its references would no longer be clear. The new recommendations join `findings`
+        without a number; `_assign_numbers` gives them the next free ones.
         """
+        applied = 0
         for decision in decisions:
             if decision.status != "offen":
                 continue
@@ -570,21 +587,26 @@ class ReportFinalizer:
             if in_group:
                 decision.status = "manuell pruefen: die AG ist Teil einer Dublettengruppe; Aufteilung nicht eindeutig"
                 continue
-            count = len(decision.teilbefunde)
+            major = [part for part in decision.teilbefunde if part["kategorie"] == "AG"]
+            minor = [part for part in decision.teilbefunde if part["kategorie"] == "E"]
+            outcome = (
+                f"{len(minor)} Empfehlung(en) abgespalten, die AG bleibt mit {len(major)} wesentlichen Teilbefund(en)"
+                if major else f"AG in {len(minor)} Empfehlungen aufgeteilt"
+            )
             if not self.apply_ag_split:
-                decision.status = (
-                    f"manuell pruefen: Aufteilung in {count} Empfehlungen vorgeschlagen; die Umklassifizierung "
-                    f"AG -> E bedarf der Freigabe durch den Auditor (--apply-ag-split)"
-                )
+                decision.status = f"manuell pruefen: Aufteilung nur vorgeschlagen (--propose-ag-split): {outcome}"
                 continue
-            for index, part in enumerate(decision.teilbefunde, start=1):
-                description = f"{part['beschreibung']} Korrektur: {part['korrektur']}"
+
+            def text_of(part: Dict[str, str]) -> str:
+                return f"{part['beschreibung']} Korrektur: {part['korrektur']}"
+
+            for index, part in enumerate(minor, start=1):
                 new = Finding(
-                    key=f"{finding.key}/T{index}", category="E", number=None, description=description,
+                    key=f"{finding.key}/T{index}", category="E", number=None, description=text_of(part),
                     source=finding.source, previous=False, open=True, order=len(findings),
                     row={
                         "Nummer": "",
-                        "Beschreibung der Empfehlung": description,
+                        "Beschreibung der Empfehlung": text_of(part),
                         "Quelle (Kapitel)": finding.source,
                         "Behebungsfrist": "N/A",
                         "Status": "Zur Umsetzung empfohlen",
@@ -594,11 +616,19 @@ class ReportFinalizer:
                 findings.append(new)
                 findings_by_key[new.key] = new
                 finding.split_into.append(new.key)
+            if major:
+                # The old text still identifies the finding for a legacy '[AG] text' item.
+                finding.aliases.append(finding.description)
+                finding.description = " ".join(text_of(part) for part in major)
+                finding.row["Beschreibung der Abweichung"] = finding.description
+                decision.status = f"angewendet (AG bleibt; {len(minor)} E abgespalten)"
+            else:
+                finding.dissolved = True
+                decision.status = f"angewendet (AG -> {len(minor)} E; Aufteilung)"
             decision.ids = [finding.key, *finding.split_into]
-            decision.wirkung.append(
-                f"{finding.key} in {count} Empfehlungen aufgeteilt; die Nummer der AG wird nicht neu vergeben"
-            )
-            decision.status = f"angewendet (AG -> {count} E; Aufteilung)"
+            decision.wirkung.append(f"{finding.key}: {outcome}")
+            applied += 1
+        return applied
 
     @staticmethod
     def _group_guard(ids: List[str], keep: str, findings_by_key: Dict[str, Finding]) -> Optional[str]:
@@ -726,14 +756,15 @@ class ReportFinalizer:
     def _assign_numbers(findings: List[Finding]) -> Dict[str, str]:
         """Previous findings keep their number as written; new ones continue per category.
 
-        A split AG still takes its number, although it has no row any more, and the number of
-        an AG split in an earlier run (recorded with its recommendations) is skipped: a number
-        that once named a finding never names another one.
+        A dissolved AG still takes its number, although it has no row any more, and the number
+        of an AG dissolved in an earlier run (recorded with its recommendations, held by no
+        row) is skipped: a number that once named a finding never names another one.
         """
+        held = {(f.category, f.number) for f in findings if f.number is not None}
         reserved: Dict[str, Set[int]] = {}
         for f in findings:
             category, number = parse_finding_id(f.row.get(SOURCE_FINDING_FIELD))
-            if category:
+            if category and (category, number) not in held:
                 reserved.setdefault(category, set()).add(number)
         renumbered: Dict[str, str] = {}
         for category in FINDINGS_TABLES:
@@ -753,26 +784,33 @@ class ReportFinalizer:
                     renumbered[f.key] = f.final_id
         by_key = {f.key: f for f in findings}
         for f in findings:
-            if f.split_from:
+            if f.split_from and f.category == "E" and not f.dropped:
                 f.row[SOURCE_FINDING_FIELD] = by_key[f.split_from].final_id
         return renumbered
 
     @staticmethod
     def _final_ids_of(findings_by_key: Dict[str, Finding], key: str) -> List[str]:
         """The final number(s) a finding is known by: its own, the survivor's when it was
-        folded or closed, or those of its recommendations when it was split."""
-        seen = set()
-        while key not in seen:
-            seen.add(key)
-            f = findings_by_key[key]
-            nxt = f.folded_into or f.closed_by
-            if nxt is None:
-                break
-            key = nxt
-        f = findings_by_key[key]
-        if f.split_into:
-            return [findings_by_key[k].final_id or k for k in f.split_into]
-        return [f.final_id or f.key]
+        folded or closed, and those of the recommendations split off it (alone, when the AG
+        was dissolved)."""
+        ids: List[str] = []
+        seen: Set[str] = set()
+
+        def collect(current: str) -> None:
+            while current not in seen:
+                seen.add(current)
+                f = findings_by_key[current]
+                nxt = f.folded_into or f.closed_by
+                if nxt is None:
+                    if not f.dissolved:
+                        ids.append(f.final_id or f.key)
+                    for part in f.split_into:
+                        collect(part)
+                    return
+                current = nxt
+
+        collect(key)
+        return list(dict.fromkeys(ids)) or [findings_by_key[key].final_id or key]
 
     @classmethod
     def _final_id_of(cls, findings_by_key: Dict[str, Finding], key: str) -> str:
@@ -814,6 +852,10 @@ class ReportFinalizer:
                             lambda m: remap_id_token(m.group("id")), text
                         )
                 f.row["Nummer"] = f.final_id
+                recorded = f.row.get(SOURCE_FINDING_FIELD)
+                if not f.split_from and isinstance(recorded, str) and ID_RE.fullmatch(recorded.strip()):
+                    # Recorded in an earlier run: follow the AG if this run renumbered it.
+                    f.row[SOURCE_FINDING_FIELD] = remap_id_token(recorded.strip())
                 if f.closed_by:
                     f.row["Status"] = f"Geschlossen, siehe {self._final_id_of(findings_by_key, f.closed_by)}"
                 elif isinstance(f.row.get("Status"), str):
@@ -1182,8 +1224,23 @@ class ReportFinalizer:
 
         self._apply(decisions, findings_by_key)
         closed_not_refound, ignored_ids = self._close_not_refound(response, findings_by_key)
-        self._apply_splits(split_decisions, findings, findings_by_key)
+        splits_applied = self._apply_splits(split_decisions, findings, findings_by_key)
         decisions.extend(split_decisions)
+
+        # A split changes the rows the groups were formed over. The new recommendations may
+        # repeat existing ones, and together with those they may be more than seven pointing
+        # the same way, which makes them an AG again. So the rows as they stand now are
+        # grouped once more; this pass forms groups only and splits nothing.
+        second_pass_source = None
+        if splits_applied:
+            active = [f for f in findings if not f.dropped]
+            second, second_pass_source = await self._model_groups(active)
+            second_decisions = self._model_decisions(second, findings_by_key)
+            for decision in second_decisions:
+                decision.quelle = "modell (2. Durchgang nach Aufteilung)"
+            logging.info(f"Second pass after {splits_applied} split(s): {len(second_decisions)} group(s) ({second_pass_source}).")
+            self._apply(second_decisions, findings_by_key)
+            decisions.extend(second_decisions)
         previous_open = sum(1 for f in findings if f.previous and f.open)
         logging.info(
             f"{previous_open} previous finding(s) were open; {len(closed_not_refound)} document-review finding(s) "
@@ -1198,7 +1255,14 @@ class ReportFinalizer:
         centralize_findings(report, strict=False)
         reference_warnings = validate_report_references(report, allow_unresolved=True) + count_notes
         splits = [
-            {"quelle": f.final_id, "empfehlungen": [findings_by_key[k].final_id for k in f.split_into]}
+            {
+                "quelle": f.final_id,
+                "ag_bleibt": not f.dissolved,
+                # A recommendation the second pass merged shows the number it went into.
+                "empfehlungen": list(dict.fromkeys(
+                    final_id for k in f.split_into for final_id in self._final_ids_of(findings_by_key, k)
+                )),
+            }
             for f in findings if f.split_into
         ]
         referenced = {
@@ -1206,7 +1270,7 @@ class ReportFinalizer:
         } | set(self._all_finding_references(report))
         for split in splits:
             missing = [e for e in split["empfehlungen"] if e not in referenced]
-            if missing and len(missing) < len(split["empfehlungen"]):
+            if missing and len(missing) < len(split["empfehlungen"]):  # an AG no chapter names has no reference to move
                 reference_warnings.append(
                     f"Aufteilung {split['quelle']}: {', '.join(missing)} wird in keinem Fachkapitel referenziert"
                 )
@@ -1226,7 +1290,7 @@ class ReportFinalizer:
             "previous": previous,
             "new": total - previous,
             "groups_deterministic": sum(1 for d in groups if d.quelle == "deterministisch"),
-            "groups_model": sum(1 for d in groups if d.quelle == "modell"),
+            "groups_model": sum(1 for d in groups if d.quelle.startswith("modell")),
             "groups_applied": len(applied),
             "regraded": sum(1 for d in applied if d.status.startswith("angewendet (Neubewertung")),
             "groups_below_threshold": sum(1 for d in manual if d.status.startswith("manuell pruefen: Konfidenz")),
@@ -1234,12 +1298,13 @@ class ReportFinalizer:
             "groups_rejected": sum(1 for d in groups if d.status.startswith(("verworfen", "uebersprungen"))),
             "new_dropped": sum(1 for f in findings if f.folded_into is not None),
             "ag_splits_applied": len(splits),
-            "ag_splits_proposed": sum(1 for d in split_all if "Freigabe durch den Auditor" in d.status),
+            "ag_splits_dissolved": sum(1 for f in findings if f.dissolved),
+            "ag_splits_proposed": sum(1 for d in split_all if "nur vorgeschlagen" in d.status),
             "ag_splits_manual": sum(
-                1 for d in split_all if d.status.startswith("manuell") and "Freigabe durch den Auditor" not in d.status
+                1 for d in split_all if d.status.startswith("manuell") and "nur vorgeschlagen" not in d.status
             ),
             "ag_kept_collective": sum(1 for d in split_all if d.status.startswith("unveraendert")),
-            "recommendations_from_splits": sum(len(split["empfehlungen"]) for split in splits),
+            "recommendations_from_splits": sum(len(f.split_into) for f in findings),
             "previous_closed": sum(1 for f in findings if f.closed_by),
             "previous_open": previous_open,
             "previous_closed_not_refound": len(closed_not_refound),
@@ -1257,14 +1322,16 @@ class ReportFinalizer:
             f"{counts['chapter_references']} chapter reference(s) written, {counts['chapter_unmatched']} unmatched."
         )
         logging.info(
-            f"Collective AGs: {counts['ag_splits_applied']} split into {counts['recommendations_from_splits']} "
-            f"recommendation(s), {counts['ag_splits_proposed']} split(s) proposed and waiting for the auditor's "
-            f"approval, {counts['ag_splits_manual']} left for manual review, {counts['ag_kept_collective']} kept as "
-            f"one AG (more than {FINALIZER_RECOMMENDATION_AG_THRESHOLD} Teilbefunde)."
+            f"Collective AGs: {counts['ag_splits_applied']} split ({counts['ag_splits_dissolved']} dissolved, the rest "
+            f"keep their major Teilbefunde) into {counts['recommendations_from_splits']} recommendation(s), "
+            f"{counts['ag_splits_proposed']} split(s) only proposed, {counts['ag_splits_manual']} left for manual "
+            f"review, {counts['ag_kept_collective']} unchanged (more than {FINALIZER_RECOMMENDATION_AG_THRESHOLD} "
+            f"Teilbefunde, or all of them major)."
         )
         log = {
             "stage": STAGE_NAME,
             "groups_source": groups_source,
+            "second_pass_source": second_pass_source,
             "confidence_threshold": FINALIZER_CONFIDENCE_THRESHOLD,
             "max_new_per_group": FINALIZER_MAX_NEW_PER_GROUP,
             "ag_split_threshold": FINALIZER_RECOMMENDATION_AG_THRESHOLD,

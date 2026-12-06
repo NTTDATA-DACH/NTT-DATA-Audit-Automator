@@ -125,11 +125,12 @@ RISIKOANALYSE_MASSNAHMEN_BASE = f"{INTERMEDIARY_BASE}/risikoanalyse"
 # A duplicate group is applied only when the model is at least this sure; groups below the
 # threshold are logged for the auditor and leave the report untouched.
 FINALIZER_CONFIDENCE_THRESHOLD = 0.9
-# The rule of seven, in both directions. More than this many current recommendations pointing
-# in the same direction (i.e. >= 8) become one structural AG in the finalizer; up to this
-# count they remain individual E rows. And a collective AG of the current audit that bundles
-# more than this many Teilbefunde stays one AG; with two to seven it is split into single
-# recommendations, once the auditor has approved the re-grading (--apply-ag-split).
+# Many small things make a deviation; the rule of seven says how many. More than this many
+# current recommendations pointing in the same direction (i.e. >= 8) become one structural AG
+# in the finalizer; up to this count they remain individual E rows. And a collective AG of
+# the current audit that bundles more than this many Teilbefunde stays one AG; with two to
+# seven, its small Teilbefunde become single recommendations and only the major ones
+# (Grundsatz 4b) stay the AG.
 FINALIZER_RECOMMENDATION_AG_THRESHOLD = 7
 # A semantic duplicate group may fold at most this many findings of the current audit into one.
 # Larger groups are topic clusters ("everything about A.1") and are left for the auditor.

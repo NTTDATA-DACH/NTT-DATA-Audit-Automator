@@ -79,11 +79,20 @@
                 "korrektur": {
                   "type": "string",
                   "description": "Was konkret zu korrigieren ist."
+                },
+                "kategorie": {
+                  "type": "string",
+                  "enum": [
+                    "AG",
+                    "E"
+                  ],
+                  "description": "Einstufung dieses Teilbefunds für sich allein nach Grundsatz 4: 'AG' nur bei einer wesentlichen Abweichung (Grundsatz 4b), sonst 'E'."
                 }
               },
               "required": [
                 "beschreibung",
-                "korrektur"
+                "korrektur",
+                "kategorie"
               ]
             }
           },
