@@ -469,37 +469,49 @@ class Chapter5Runner:
             return BEWERTUNG_BY_STATUS.get(next(iter(statuses)), "N/A")
         return BEWERTUNG_BY_STATUS[STATUS_TEILWEISE]
 
+    # Length the explanation of one A.4 entry is cut to in the 5.6.2 cell.
+    DOCUMENTATION_BUDGET = 300
+
     def _customer_documentation_for(self, entries: List[Dict[str, Any]]) -> str:
-        """Render A.4 entries in 5.5.2 format within a 300-character cell budget, keeping
-        Zielobjekt identity when a measure spans several Zielobjekte."""
+        """The A.4 side of a measure for the 5.6.2 cell, in the 5.5.2 format.
+
+        One entry is cut to DOCUMENTATION_BUDGET characters. Several Zielobjekte share that
+        budget for their explanations only: every Zielobjekt and its Umsetzungsstatus is
+        always listed, because the cell is where the auditor sees on which object the measure
+        is open. Zielobjekte with the same status and explanation (a measure written for the
+        whole Informationsverbund) form one block.
+        """
         if len(entries) == 1:
             entry = entries[0]
             return self._customer_documentation(
                 entry,
                 normalize_status(entry.get("umsetzungsstatus")),
-                max_length=300,
+                max_length=self.DOCUMENTATION_BUDGET,
             )
-        # Share the 300-char cell budget across blocks; if there are many Zielobjekte, cap the
-        # joined output cleanly at 300 chars as a final guard.
-        separator = "\n\n"
-        per_entry = max(60, (300 - len(separator) * (len(entries) - 1)) // len(entries))
-        blocks = []
+        blocks: Dict[Tuple[str, str], List[str]] = {}
         for entry in entries:
+            status = normalize_status(entry.get("umsetzungsstatus")) or str(entry.get("umsetzungsstatus") or "").strip() or "nicht angegeben"
+            explanation = str(entry.get("umsetzungserlaeuterung") or "").strip() or "(keine Umsetzungserläuterung im A.4)"
             kuerzel = entry.get("zielobjekt_kuerzel") or "Zielobjekt unbekannt"
             name = entry.get("zielobjekt_name")
-            zo_label = f"{kuerzel} ({name})" if name and name != kuerzel else kuerzel
-            blocks.append(
-                self._customer_documentation(
-                    entry,
-                    normalize_status(entry.get("umsetzungsstatus")),
-                    max_length=per_entry,
-                    zielobjekt_prefix=f"Zielobjekt {zo_label} — ",
-                )
+            blocks.setdefault((status, explanation), []).append(
+                f"{kuerzel} ({name})" if name and name != kuerzel else kuerzel
             )
-        joined = separator.join(blocks)
-        if len(joined) > 300:
-            joined = joined[:299].rstrip() + "…"
-        return joined
+        headers = {
+            key: f"{'Zielobjekte' if len(labels) > 1 else 'Zielobjekt'} {', '.join(labels)} — Umsetzungsstatus: {key[0]}"
+            for key, labels in blocks.items()
+        }
+        separator = "\n\n"
+        fixed = sum(len(header) + len(separator) for header in headers.values()) + len(separator) * (len(blocks) - 1)
+        per_explanation = (self.DOCUMENTATION_BUDGET - fixed) // len(blocks)
+        rendered = []
+        for key, header in headers.items():
+            explanation = key[1]
+            if len(explanation) > per_explanation:
+                # Too little room for a readable excerpt: the status line alone, never a cut header.
+                explanation = explanation[:per_explanation - 1].rstrip() + "…" if per_explanation >= 40 else ""
+            rendered.append(f"{header}{separator}{explanation}" if explanation else header)
+        return separator.join(rendered)
 
     def _generate_risikoanalyse_checklist(
         self,

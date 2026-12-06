@@ -55,10 +55,59 @@
         "type": "string"
       },
       "description": "IDs der offenen Feststellungen des vorherigen Audits (offen=true), die sich auf die Dokumentenpruefung beziehen; leer, wenn keine."
+    },
+    "ag_aufteilungen": {
+      "type": "array",
+      "description": "Ein Eintrag je geringfügiger Abweichung (AG) des aktuellen Audits, die mindestens zwei fachlich eigenständige Teilbefunde bündelt. Leer, wenn es keine Sammelabweichung gibt.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Die ID der AG, exakt wie in der Aufgabe geliefert."
+          },
+          "teilbefunde": {
+            "type": "array",
+            "description": "Alle Teilbefunde der AG, je einer pro eigenständiger Korrekturhandlung; vollständig, auch bei mehr als sieben.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "beschreibung": {
+                  "type": "string",
+                  "description": "Was festgestellt wurde und wo, mit den zugehörigen Belegen der AG in deren Schreibweise."
+                },
+                "korrektur": {
+                  "type": "string",
+                  "description": "Was konkret zu korrigieren ist."
+                }
+              },
+              "required": [
+                "beschreibung",
+                "korrektur"
+              ]
+            }
+          },
+          "begruendung": {
+            "type": "string",
+            "description": "Ein bis zwei Sätze: warum die Teilbefunde unabhängig voneinander zu korrigieren sind."
+          },
+          "konfidenz": {
+            "type": "number",
+            "description": "Sicherheit von 0 bis 1, dass die Teilbefunde die AG vollständig und ohne Überschneidung wiedergeben."
+          }
+        },
+        "required": [
+          "id",
+          "teilbefunde",
+          "begruendung",
+          "konfidenz"
+        ]
+      }
     }
   },
   "required": [
     "gruppen",
-    "dokumentenpruefung_ids"
+    "dokumentenpruefung_ids",
+    "ag_aufteilungen"
   ]
 }

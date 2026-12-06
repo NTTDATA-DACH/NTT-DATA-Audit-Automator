@@ -17,6 +17,7 @@ from src.audit.report_references import (
     attach_summary_references,
     centralize_findings,
     fallback_assessment,
+    finding_entries,
     normalized,
     reference_text,
     validate_report_references,
@@ -193,9 +194,11 @@ class ReportGenerator:
         if not self._validate_report_against_schema(report):
             logging.error("CRITICAL: Assembled report failed schema validation. Report will not be saved.")
             return
+        # Not final yet: the finalizer assigns the final numbers, so an irregular number is
+        # reported here and does not cost the whole report.
         expected_refs = self._bind_provenance_references(report)
-        centralize_findings(report)
-        validate_report_references(report, expected_section_refs=expected_refs)
+        centralize_findings(report, final=False)
+        validate_report_references(report, expected_section_refs=expected_refs, final=False)
         logging.info("Final report passed structural and schema validation.")
 
         today = datetime.now()
@@ -290,11 +293,12 @@ class ReportGenerator:
                     structured.append(result["finding"])
                 structured.extend(f for f in result.get("findings") or [] if isinstance(f, dict))
                 for item, finding in zip((i for i in finding_list if i.get("type") == "finding"), structured):
-                    if finding.get("assessment"):
+                    assessment = str(finding.get("assessment") or "").strip()
+                    if assessment:
                         if finding.get("category") == "OK":
-                            item["findingText"] = finding["assessment"]
+                            item["findingText"] = assessment
                         else:
-                            item["assessment"] = finding["assessment"]
+                            item["assessment"] = assessment
 
         if "answers" in result:
             answers = result.get("answers", [])
@@ -360,7 +364,7 @@ class ReportGenerator:
                     continue
                 matched = remaining.pop(match_idx)
                 fid = str(matched["id"])
-                assessment = item.pop("assessment", "") or fallback_assessment(content)
+                assessment = str(item.pop("assessment", "") or "").strip() or fallback_assessment(content)
                 item["findingReferences"] = [fid]
                 item["findingText"] = " ".join(filter(None, (assessment, reference_text([fid]))))
                 bound_ids.append(fid)
@@ -378,6 +382,7 @@ class ReportGenerator:
                 [("Chapter-5", "risikoanalyseA5.zusammenfassungDerRisikoanalyse")],
             ),
         ]
+        known_ids = set(finding_entries(report, final=False))
         for summary_path, sources in summary_bindings:
             scoped_ids: List[str] = []
             for src in sources:
@@ -390,7 +395,7 @@ class ReportGenerator:
             content = self._ensure_list_path_exists(report, f"{summary_path}.content", min_length=0)
             prose_item = next((i for i in content if isinstance(i, dict) and i.get("type") == "prose" and str(i.get("text") or "").strip()), None)
             if prose_item is not None:
-                attach_summary_references(prose_item, scoped_ids)
+                attach_summary_references(prose_item, scoped_ids, known_ids)
                 expected[summary_path] = list(prose_item.get("findingReferences") or [])
 
         return expected

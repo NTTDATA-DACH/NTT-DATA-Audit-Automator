@@ -30,9 +30,13 @@ differently shows up as "0 requirements" in the log and fails the stage, never a
   "Umsetzungserläuterung:" and, if the tool exports one, a check date ("Letzte Prüfung").
   "Umsetzung bis" is a target date, not a check date, and is ignored.
 * A GRC tool (verinice) may list one or more Maßnahmen attached to a requirement below it,
-  with their own status, explanation and check-date rows. Once a Maßnahme header or a
-  repeated requirement label appears, the requirement's own field block is closed so attached
-  Maßnahme fields never overwrite or leak into the Anforderung.
+  with their own status, explanation and check-date rows. Once a Maßnahme header appears or
+  a label of the requirement comes a second time, the requirement's own field block is closed
+  so attached Maßnahme fields never overwrite or leak into the Anforderung. Nothing else
+  closes it: a row without a label ("Verantwortlich | IT-Betrieb") is skipped, and two
+  different labels of one kind ("Geprüft durch:", "Letzte Prüfung:") are not a repetition.
+* A check-date label whose value carries no digit ("Geprüft durch: M. Muster") names a
+  person, not a date, and is ignored.
 * A value sits in the first non-empty cell after its label. A requirement without a check
   date gets the document date from the info block.
 """
@@ -49,7 +53,8 @@ from .zielobjekt_index import canonical_kuerzel, normalize_key, zielobjekte_from
 # extraction stage re-parses a stored result written by an older version instead of reusing it.
 # 3: merge parsed Baustein-to-Zielobjekt mapping into the system structure map and close a
 # requirement's field block at attached Maßnahme boundaries.
-SHEET_PARSER_VERSION = 3
+# 4: only a Maßnahme header or a repeated label closes the block; a check date needs a digit.
+SHEET_PARSER_VERSION = 4
 
 # "ISMS.1.A1  Titel" / "ISMS.1.A1" alone (title in the next cell). Checked before the Baustein
 # pattern, which would otherwise match the "ISMS.1" prefix of a requirement ID.
@@ -207,7 +212,7 @@ def parse_rows(rows: Iterable[Sequence[Any]]) -> Dict[str, Any]:
     anforderungen: List[Dict[str, Any]] = []
     current_zo: Optional[Tuple[str, str]] = None
     current: Optional[Dict[str, Any]] = None
-    seen_labels: set = set()
+    seen_labels: set = set()  # normalised label texts of the current requirement's own block
     in_massnahme = False
 
     for row_no, row in enumerate(rows, start=1):
@@ -255,9 +260,7 @@ def parse_rows(rows: Iterable[Sequence[Any]]) -> Dict[str, Any]:
             elif first_col == 0:
                 kuerzel, name = first, nonempty[-1]
             else:
-                if current is not None and seen_labels:
-                    in_massnahme = True
-                continue  # an indented sub-header or value without a label
+                continue  # a value without a label (continuation line): nothing to assign it to
             if header.get("information") and _norm(name) == _norm(header["information"]):
                 kuerzel = INFORMATIONSVERBUND_KUERZEL
             current_zo = (kuerzel, name)
@@ -271,15 +274,16 @@ def parse_rows(rows: Iterable[Sequence[Any]]) -> Dict[str, Any]:
             if in_massnahme:
                 continue
             if kind in ("status", "erlaeuterung", "pruefdatum"):
-                if kind in seen_labels:
+                label = _norm(first)
+                if label in seen_labels:
                     in_massnahme = True
                     continue
-                seen_labels.add(kind)
+                seen_labels.add(label)
             if kind == "status":
                 current["umsetzungsstatus"] = normalize_status(value)
             elif kind == "erlaeuterung":
                 current["umsetzungserlaeuterung"] = value
-            elif kind == "pruefdatum":
+            elif kind == "pruefdatum" and any(ch.isdigit() for ch in value):
                 current["datumLetztePruefung"] = normalize_date(value)
             continue
 

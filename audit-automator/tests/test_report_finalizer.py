@@ -186,22 +186,46 @@ def test_chapter_items_get_the_final_number_and_ok_items_stay():
     assert log["counts"]["chapter_references"] == 3 and log["counts"]["chapter_unmatched"] == 0
 
 
-def test_lightly_edited_legacy_detail_requires_manual_reference_resolution():
+def test_legacy_detail_with_an_appended_remark_still_finds_its_row():
+    """Review finding: hand-edited reports of the old '[AG] text' form are in use; a remark
+    appended to one copy must not stop the stage."""
     report = _report()
     dp = report["bsiAuditReport"]["dokumentenpruefung"]
     dp["realisierungsplanA6"]["content"][3]["findingText"] = f"[AG] {NEW_TERMINE} Siehe Kapitel 3.8."
-    with pytest.raises(ValueError, match="unresolved findings"):
-        _finalize(report, NO_GROUPS)
+    out, log, _, _ = _finalize(report, NO_GROUPS)
+    item = out["bsiAuditReport"]["dokumentenpruefung"]["realisierungsplanA6"]["content"][3]
+    assert item["findingReferences"] == ["AG-103"]
+    ref = next(r for r in log["chapter_references"] if r["path"].endswith("realisierungsplanA6.content[3]"))
+    assert ref["match"] == "enthalten" and ref["final_ids"] == ["AG-103"]
 
 
-def test_changed_legacy_detail_is_not_matched_by_similarity():
+def test_lightly_reworded_legacy_detail_is_matched_by_similarity():
     report = _report()
     dp = report["bsiAuditReport"]["dokumentenpruefung"]
     dp["modellierungDesInformationsverbundesA3"]["content"][1]["findingText"] = (
         f"[AG] {NEW_MODELLIERUNG.replace('erhebliche', 'deutliche')}"
     )
-    with pytest.raises(ValueError, match="unresolved findings"):
-        _finalize(report, NO_GROUPS)
+    out, log, _, _ = _finalize(report, NO_GROUPS)
+    item = out["bsiAuditReport"]["dokumentenpruefung"]["modellierungDesInformationsverbundesA3"]["content"][1]
+    assert item["findingReferences"] == ["AG-101"]
+    ref = next(r for r in log["chapter_references"] if "modellierungDesInformationsverbundesA3" in r["path"])
+    assert ref["match"].startswith("aehnlich 0.9")
+
+
+def test_legacy_detail_without_a_row_is_left_for_the_auditor_and_the_report_is_still_written():
+    report = _report()
+    dp = report["bsiAuditReport"]["dokumentenpruefung"]
+    path = "output/results/report_261019.json"
+    for text in ("[AG] Eine Feststellung, zu der es in Kapitel 7.2 keine Zeile gibt.", "[AG-999] Verweis auf eine gelöschte Zeile."):
+        dp["modellierungDesInformationsverbundesA3"]["content"][1]["findingText"] = text
+        gcs = _FakeGcs({path: json.dumps(report)})
+        finalizer = ReportFinalizer(_Config(), gcs, _FakeAi(NO_GROUPS))
+        asyncio.run(finalizer.run(path))
+        saved = json.loads(gcs.stored[finalizer.output_path_for(path)])
+        log = json.loads(gcs.stored[finalizer.log_path_for(path)])
+        assert saved["bsiAuditReport"]["dokumentenpruefung"]["modellierungDesInformationsverbundesA3"]["content"][1]["findingText"] == text
+        assert log["counts"]["chapter_unmatched"] == 1
+        assert any("Unresolved finding" in warning for warning in log["reference_warnings"])
 
 
 # ----------------------------------------------------------------------------- model groups
@@ -484,15 +508,13 @@ def test_customer_room_and_asset_ids_are_never_rewritten_during_renumbering():
     assert "Raum E-02" in out["bsiAuditReport"]["vorOrtAudit"]["verifikationDesITGrundschutzChecks"]["einzelergebnisse"]["bausteinPruefungen"][0]["anforderungen"][0]["dokuAntragsteller"]
 
 
-@pytest.mark.parametrize("mutation", ["missing", "duplicate", "wrong_target", "duplicate_detail"])
+@pytest.mark.parametrize("mutation", ["missing", "duplicate", "duplicate_detail"])
 def test_invalid_references_prevent_final_output(mutation):
     report = _report()
     if mutation == "missing":
-        report["bsiAuditReport"]["gesamtvotum"]["gesamteinschaetzung"] = "Siehe AG-999."
+        report["bsiAuditReport"]["gesamtvotum"]["gesamteinschaetzung"] = "Bewertung: siehe Kapitel 7.2 (AG-999)."
     elif mutation == "duplicate":
         _rows(report, "geringfuegigeAbweichungen").append(_row("AG-0190", "Kopie", "3"))
-    elif mutation == "wrong_target":
-        report["bsiAuditReport"]["dokumentenpruefung"]["modellierungDesInformationsverbundesA3"]["content"][1]["findingText"] = f"[AG-191] {NEW_MODELLIERUNG}"
     else:
         report["bsiAuditReport"]["gesamtvotum"]["gesamteinschaetzung"] = NEW_MODELLIERUNG.replace(" ", "  ").upper()
     path = "output/results/report_261019.json"
@@ -654,3 +676,228 @@ def test_5_4_without_rows_stays_unanswered():
     out, _, _, _ = _finalize(_report(), NO_GROUPS)
     filled = out["bsiAuditReport"]["vorOrtAudit"]["einhaltungAuflagen"]
     assert [i["answer"] for i in filled["content"] if i.get("type") == "question"] == [None]
+
+
+# ----------------------------------------------------------------------------- tolerant input
+def test_legacy_number_that_does_not_fit_the_text_follows_the_text():
+    report = _report()
+    report["bsiAuditReport"]["dokumentenpruefung"]["modellierungDesInformationsverbundesA3"]["content"][1]["findingText"] = f"[AG-191] {NEW_MODELLIERUNG}"
+    out, log, _, _ = _finalize(report, NO_GROUPS)
+    item = out["bsiAuditReport"]["dokumentenpruefung"]["modellierungDesInformationsverbundesA3"]["content"][1]
+    assert item["findingReferences"] == ["AG-101"]  # AG-190 carries this text, not AG-191
+
+
+def test_rows_without_a_regular_number_are_numbered_and_previous_numbers_stay_as_written():
+    """Review finding: '+ Add Row' in the editor (no number) and a scanned 'AG 3' stopped the stage."""
+    report = _report()
+    rows = _rows(report, "geringfuegigeAbweichungen")
+    rows.append(_row("", "Vor Ort ergänzte Abweichung ohne Nummer.", "5.5.2 (SYS.1.1)"))
+    rows.append(_row("AG 3", "Abweichung mit der Nummer des alten Berichts.", PREV))
+    rows.append(_row("AG-2024-03", "Abweichung mit Jahreszahl in der Nummer.", PREV))
+    path = "output/results/report_261019.json"
+    gcs = _FakeGcs({path: json.dumps(report)})
+    finalizer = ReportFinalizer(_Config(), gcs, _FakeAi(NO_GROUPS))
+    asyncio.run(finalizer.run(path))
+    saved = json.loads(gcs.stored[finalizer.output_path_for(path)])
+    log = json.loads(gcs.stored[finalizer.log_path_for(path)])
+    by_text = {r["Beschreibung der Abweichung"]: r["Nummer"] for r in _rows(saved, "geringfuegigeAbweichungen")}
+    assert by_text["Vor Ort ergänzte Abweichung ohne Nummer."] == "AG-104"
+    assert by_text["Abweichung mit der Nummer des alten Berichts."] == "AG 3"
+    assert by_text["Abweichung mit Jahreszahl in der Nummer."] == "AG-2024-03"
+    assert len(log["input_warnings"]) == 3
+
+
+def test_customer_text_after_siehe_is_neither_an_error_nor_renumbered():
+    """Review finding: 'siehe E-22 im Gebäudeplan' raised 'missing ID' when no E-22 existed."""
+    report = _report()
+    report["bsiAuditReport"]["gesamtvotum"]["gesamteinschaetzung"] = (
+        "Im Serverraum (siehe E-22 im Gebäudeplan, vgl. AG-ISMS) fehlt der Melder; siehe AG-190 und E-Mail-Richtlinie."
+    )
+    out, log, _, _ = _finalize(report, NO_GROUPS)
+    assert out["bsiAuditReport"]["gesamtvotum"]["gesamteinschaetzung"] == (
+        "Im Serverraum (siehe E-22 im Gebäudeplan, vgl. AG-ISMS) fehlt der Melder; siehe AG-101 und E-Mail-Richtlinie."
+    )
+    assert any("E-22" in warning for warning in log["reference_warnings"])
+
+
+# ----------------------------------------------------------------------------- collective AG split
+SAMMEL = (
+    "Die Strukturanalyse A.1 ist in drei Punkten fehlerhaft: Der Server SRV-01 fehlt in Tabelle 4.2. "
+    "Für die Anwendung APP-07 ist kein Verantwortlicher eingetragen. Der Raum R-12 ist dem Standort "
+    "Musterstadt statt Beispielhausen zugeordnet (BSI-Standard 200-2, Kapitel 8.1)."
+)
+TEILBEFUNDE = [
+    {"beschreibung": "In der Strukturanalyse A.1 fehlt der Server SRV-01 in Tabelle 4.2.",
+     "korrektur": "SRV-01 in Tabelle 4.2 der A.1 nachtragen."},
+    {"beschreibung": "Für die Anwendung APP-07 ist in der A.1 kein Verantwortlicher eingetragen.",
+     "korrektur": "Den Verantwortlichen für APP-07 in der A.1 ergänzen."},
+    {"beschreibung": "Der Raum R-12 ist in der A.1 dem Standort Musterstadt statt Beispielhausen zugeordnet (BSI-Standard 200-2, Kapitel 8.1).",
+     "korrektur": "Die Standortzuordnung von R-12 in der A.1 berichtigen."},
+]
+
+
+def _sammel_report():
+    """_report() with a collective AG (AG-194) in 3.3.5, referenced by its section and a Votum."""
+    report = _report()
+    _rows(report, "geringfuegigeAbweichungen").append(_row("AG-194", SAMMEL, "3.3.5"))
+    a1 = report["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]
+    a1["listeDerItSysteme"]["content"][0]["answer"] = False
+    a1["listeDerItSysteme"]["content"][1].update({
+        "findingText": "Die Liste der IT-Systeme liegt vor. Abweichungen: siehe Kapitel 7.2 (AG-194).",
+        "findingReferences": ["AG-194"],
+    })
+    a1["ergebnisDerStrukturanalyse"]["content"][0].update({
+        "text": "Die Strukturanalyse ist im Wesentlichen nachvollziehbar. Abweichungen: siehe Kapitel 7.2 (AG-191, AG-194).",
+        "findingReferences": ["AG-191", "AG-194"],
+    })
+    return report
+
+
+def _split_response(teilbefunde=None, konfidenz=0.95, ag="AG-194"):
+    return {"gruppen": [], "dokumentenpruefung_ids": [], "ag_aufteilungen": [{
+        "id": ag, "teilbefunde": TEILBEFUNDE if teilbefunde is None else teilbefunde,
+        "begruendung": "Drei Angaben der A.1 sind unabhängig voneinander zu korrigieren.", "konfidenz": konfidenz,
+    }]}
+
+
+def _finalize_split(report, response, apply=True):
+    finalizer = ReportFinalizer(_Config(), _FakeGcs(), _FakeAi(response), apply_ag_split=apply)
+    return asyncio.run(finalizer.finalize(report))
+
+
+def _split_decision(log):
+    return next(d for d in log["decisions"] if d["art"] == "ag_aufteilung")
+
+
+def test_collective_ag_is_only_proposed_for_splitting_until_the_auditor_approves():
+    out, log = _finalize_split(_sammel_report(), _split_response(), apply=False)
+    assert SAMMEL in [r["Beschreibung der Abweichung"] for r in _rows(out, "geringfuegigeAbweichungen")]
+    assert [r["Nummer"] for r in _rows(out, "empfehlungen")] == ["E-01", "E-02"]
+    decision = _split_decision(log)
+    assert decision["status"].startswith("manuell pruefen: Aufteilung in 3 Empfehlungen vorgeschlagen")
+    assert decision["teilbefunde"] == TEILBEFUNDE
+    assert log["counts"]["ag_splits_proposed"] == 1 and log["counts"]["ag_splits_applied"] == 0
+    assert log["ag_split_applied"] is False
+
+
+def test_approved_split_turns_a_collective_ag_into_tracked_recommendations():
+    out, log = _finalize_split(_sammel_report(), _split_response())
+    ag_numbers = [r["Nummer"] for r in _rows(out, "geringfuegigeAbweichungen")]
+    # AG-194 became AG-104 in the numbering and is gone; no other AG takes that number.
+    assert "AG-104" not in ag_numbers and SAMMEL not in json.dumps(out, ensure_ascii=False)
+    new = [r for r in _rows(out, "empfehlungen") if r.get("source_finding_id")]
+    assert [r["Nummer"] for r in new] == ["E-03", "E-04", "E-05"]          # after the existing E-01, E-02
+    assert {r["source_finding_id"] for r in new} == {"AG-104"}
+    assert all(r["Quelle (Kapitel)"] == "3.3.5" and r["Status"] == "Zur Umsetzung empfohlen" for r in new)
+    assert new[0]["Beschreibung der Empfehlung"] == (
+        "In der Strukturanalyse A.1 fehlt der Server SRV-01 in Tabelle 4.2. Korrektur: SRV-01 in Tabelle 4.2 der A.1 nachtragen."
+    )
+    # Every reference to the AG now names its recommendations, under the right label.
+    a1 = out["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]
+    item = a1["listeDerItSysteme"]["content"][1]
+    assert item["findingReferences"] == ["E-03", "E-04", "E-05"]
+    assert item["findingText"] == (
+        "Die Liste der IT-Systeme liegt vor. Diese Feststellung ist eine Empfehlung, keine Abweichung. "
+        "Empfehlungen: siehe Kapitel 7.2 (E-03, E-04, E-05)."
+    )
+    votum = a1["ergebnisDerStrukturanalyse"]["content"][0]
+    assert votum["findingReferences"] == ["AG-102", "E-03", "E-04", "E-05"]
+    assert "Abweichungen: siehe Kapitel 7.2 (AG-102). Empfehlungen: siehe Kapitel 7.2 (E-03, E-04, E-05)." in votum["text"]
+    # Grundsatz 5: with only recommendations left, the section's single question is answered Ja.
+    assert a1["listeDerItSysteme"]["content"][0]["answer"] is True
+    assert log["ag_aufteilungen"] == [{"quelle": "AG-104", "empfehlungen": ["E-03", "E-04", "E-05"]}]
+    assert _split_decision(log)["status"] == "angewendet (AG -> 3 E; Aufteilung)"
+    assert log["counts"]["recommendations_from_splits"] == 3
+    assert rf.ReportGenerator._validate_report_against_schema(out)
+
+
+def test_number_of_a_split_ag_is_never_given_to_another_finding_on_a_rerun():
+    report = _sammel_report()
+    _rows(report, "geringfuegigeAbweichungen").append(_row("AG-195", "Eine spätere Abweichung im A.6.", "3.8"))
+    out, _ = _finalize_split(report, _split_response())
+    numbers = [r["Nummer"] for r in _rows(out, "geringfuegigeAbweichungen")]
+    assert "AG-104" not in numbers and "AG-105" in numbers
+    snapshot = copy.deepcopy(out)
+    again, _ = _finalize_split(out, NO_GROUPS)
+    assert again == snapshot
+
+
+def test_more_than_seven_teilbefunde_stay_one_collective_ag():
+    parts = [
+        {"beschreibung": f"In Tabelle 4.{n} der A.1 fehlt das Zielobjekt SRV-{n:02d}.", "korrektur": f"SRV-{n:02d} in Tabelle 4.{n} nachtragen."}
+        for n in range(1, 9)
+    ]
+    out, log = _finalize_split(_sammel_report(), _split_response(parts))
+    assert SAMMEL in [r["Beschreibung der Abweichung"] for r in _rows(out, "geringfuegigeAbweichungen")]
+    assert _split_decision(log)["status"].startswith("unveraendert: 8 Teilbefunde, mehr als 7")
+    assert log["counts"]["ag_kept_collective"] == 1
+
+
+@pytest.mark.parametrize("mutate, expected", [
+    (lambda parts: parts[:2], "Belege der AG fehlen in den Teilbefunden (200-2, 8.1, r-12)"),
+    (lambda parts: parts[:2] + [dict(parts[2], korrektur="R-12 und R-13 berichtigen.")], "Belege, die nicht in der AG stehen (r-13)"),
+    (lambda parts: parts[:2] + [dict(parts[2], korrektur="")], "Teilbefund ohne Sachverhalt oder ohne Korrekturmaßnahme"),
+    (lambda parts: parts[:1], "weniger als zwei Teilbefunde"),
+])
+def test_split_that_loses_or_invents_evidence_is_not_carried_out(mutate, expected):
+    out, log = _finalize_split(_sammel_report(), _split_response(mutate(copy.deepcopy(TEILBEFUNDE))))
+    assert SAMMEL in [r["Beschreibung der Abweichung"] for r in _rows(out, "geringfuegigeAbweichungen")]
+    assert expected in _split_decision(log)["status"]
+    assert not any(r.get("source_finding_id") for r in _rows(out, "empfehlungen"))
+
+
+def test_split_below_the_confidence_threshold_is_left_for_manual_review():
+    out, log = _finalize_split(_sammel_report(), _split_response(konfidenz=0.8))
+    assert _split_decision(log)["status"].startswith("manuell pruefen: Konfidenz 0.80")
+    assert SAMMEL in [r["Beschreibung der Abweichung"] for r in _rows(out, "geringfuegigeAbweichungen")]
+
+
+@pytest.mark.parametrize("ag", ["AG-85", "E-1", "AG-777"])
+def test_only_deviations_of_the_current_audit_are_split(ag):
+    """Rule 9: findings of the previous audit stay as they are; recommendations are not split."""
+    out, log = _finalize_split(_sammel_report(), _split_response(ag=ag))
+    assert _split_decision(log)["status"].startswith("verworfen")
+    assert not any(r.get("source_finding_id") for r in _rows(out, "empfehlungen"))
+
+
+def test_ag_that_a_duplicate_group_points_to_is_not_split():
+    response = _split_response(ag="AG-191", teilbefunde=[
+        {"beschreibung": "Der Netzplan ist nicht mit der Strukturanalyse synchronisiert.", "korrektur": "Netzplan abgleichen."},
+        {"beschreibung": "NET-07 ist doppelt vergeben.", "korrektur": "NET-07 eindeutig vergeben."},
+    ])
+    response["gruppen"] = [{
+        "art": "duplikat", "ids": ["AG-85", "AG-191"], "behalten": "AG-191", "konfidenz": 0.95,
+        "begruendung": "Beide bemängeln den doppelt vergebenen Bezeichner NET-07.",
+    }]
+    out, log = _finalize_split(_sammel_report(), response)
+    assert _split_decision(log)["status"].startswith("manuell pruefen: die AG ist Teil einer Dublettengruppe")
+
+
+def test_split_prompt_and_schema_agree_with_the_code():
+    cfg = rf.load_asset_json(rf.PROMPT_CONFIG_PATH)["stages"][rf.STAGE_NAME]["duplikate"]
+    assert "ag_aufteilungen" in cfg["ag_aufteilung"] and "mehr als sieben" in cfg["ag_aufteilung"]
+    schema = rf.load_asset_json(cfg["schema_path"])
+    assert "ag_aufteilungen" in schema["required"]
+    split = schema["properties"]["ag_aufteilungen"]["items"]
+    assert set(split["required"]) == {"id", "teilbefunde", "begruendung", "konfidenz"}
+    assert set(split["properties"]["teilbefunde"]["items"]["required"]) == {"beschreibung", "korrektur"}
+    _, _, _, ai = _finalize(_report(), NO_GROUPS)
+    assert "Dritte Aufgabe (ag_aufteilungen)" in ai.last_prompt
+
+
+def test_evidence_tokens_keep_identifiers_and_drop_counts():
+    assert rf.evidence_tokens("3 Zielobjekte (SRV-01, APP-07) in A.1, Tabelle 4.2; SYS.1.1.A3, 200-2 Kap. 8.1.4 vom 01.03.2026.") == {
+        "srv-01", "app-07", "a.1", "4.2", "sys.1.1.a3", "200-2", "8.1.4", "01.03.2026",
+    }
+
+
+def test_counts_and_ranges_the_stage_cannot_rewrite_are_reported_for_a_look():
+    """Rule 7: 'zwei Abweichungen' or 'AG-191 bis AG-194' go stale when a finding is split."""
+    report = _sammel_report()
+    votum = report["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]["ergebnisDerStrukturanalyse"]["content"][0]
+    votum["text"] = "Es bestehen zwei geringfügige Abweichungen. Abweichungen: siehe Kapitel 7.2 (AG-191, AG-194)."
+    report["bsiAuditReport"]["gesamtvotum"]["gesamteinschaetzung"] = "Offen sind AG-190 bis AG-194."
+    _, log = _finalize_split(report, _split_response())
+    warnings = log["reference_warnings"]
+    assert any("'zwei geringfügige Abweichungen'" in w and "ergebnisDerStrukturanalyse" in w for w in warnings)
+    assert any("Range of findings 'AG-190 bis AG-194'" in w for w in warnings)
