@@ -121,7 +121,10 @@ class AiClient:
 
         prompt_config = load_asset_json(PROMPT_CONFIG_PATH)
 
+        recommendation_guidance = prompt_config.get("recommendation_grouping_guidance", "")
         base_system_message = prompt_config.get("system_message", "")
+        if recommendation_guidance:
+            base_system_message = f"{base_system_message}\n\n{recommendation_guidance}"
         if not base_system_message:
             logging.warning("System message is empty. AI calls will not have a predefined persona.")
 
@@ -150,6 +153,8 @@ class AiClient:
 
         # Maker/checker: the checker prompt is generic, so one template serves every task.
         self.checker_prompt_template = prompt_config.get("checker", {}).get("prompt", "")
+        if recommendation_guidance:
+            self.checker_prompt_template = f"{self.checker_prompt_template}\n\n{recommendation_guidance}"
         self.checker_enabled = ENABLE_MAKER_CHECKER and bool(self.checker_prompt_template)
         if ENABLE_MAKER_CHECKER and not self.checker_prompt_template:
             logging.error(

@@ -376,10 +376,60 @@ def test_prompt_carries_every_finding_and_its_origin():
 def test_prompt_placeholder_and_schema_agree_with_the_code():
     cfg = rf.load_asset_json(rf.PROMPT_CONFIG_PATH)["stages"][rf.STAGE_NAME]["duplikate"]
     assert "{findings_json}" in cfg["prompt"]
+    assert "mindestens sieben Empfehlungen" in cfg["ag_zusammenfassung"]
     schema = rf.load_asset_json(cfg["schema_path"])
-    assert set(schema["properties"]["gruppen"]["items"]["required"]) == {"ids", "behalten", "begruendung", "konfidenz"}
+    assert set(schema["properties"]["gruppen"]["items"]["required"]) == {
+        "art", "ids", "behalten", "begruendung", "konfidenz",
+    }
     assert "dokumentenpruefung_ids" in schema["required"] and "dokumentenpruefung_ids" in cfg["prompt"]
     assert "offen=true" in cfg["prompt"]
+
+
+def _recommendations(report, count):
+    rows = _rows(report, "empfehlungen")
+    for number in range(2, count + 1):
+        rows.append(_row(f"E-{number}", "Wiederkehrende Empfehlung zur Dokumentation.", "3", category="E"))
+    return [row["Nummer"] for row in rows if not row["Quelle (Kapitel)"].startswith("Previous")]
+
+
+def test_six_similar_recommendations_remain_recommendations():
+    report = _report()
+    ids = _recommendations(report, 6)
+    response = {"gruppen": [{
+        "art": "ag_zusammenfassung", "ids": ids, "behalten": ids[0],
+        "zusammenfassung": "Zusammengefasste strukturelle Empfehlung", "konfidenz": 0.99,
+        "begruendung": "Ähnliche Verbesserungen.",
+    }]}
+
+    out, log, _, _ = _finalize(report, response)
+
+    assert all(row["Nummer"].startswith("E-") for row in _rows(out, "empfehlungen"))
+    assert not any(row.get("Beschreibung der Abweichung") == "Zusammengefasste strukturelle Empfehlung"
+                   for row in _rows(out, "geringfuegigeAbweichungen"))
+    assert _model_decision(log)["status"].startswith("manuell pruefen: AG-Zusammenfassung unter 7")
+
+
+def test_seven_similar_recommendations_become_one_ag():
+    report = _report()
+    ids = _recommendations(report, 7)
+    report["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]["listeDerDienstleister"]["content"][1][
+        "findingText"
+    ] = "[E] Wiederkehrende Empfehlung zur Dokumentation."
+    response = {"gruppen": [{
+        "art": "ag_zusammenfassung", "ids": ids, "behalten": ids[0],
+        "zusammenfassung": "Wiederkehrende Dokumentationsmängel zeigen ein strukturelles Problem.",
+        "konfidenz": 0.99, "begruendung": "Sieben Empfehlungen weisen in dieselbe Richtung.",
+    }]}
+
+    out, log, _, _ = _finalize(report, response)
+
+    summary = [row for row in _rows(out, "geringfuegigeAbweichungen")
+               if row.get("Beschreibung der Abweichung") == response["gruppen"][0]["zusammenfassung"]]
+    assert len(summary) == 1 and summary[0]["Nummer"].startswith("AG-")
+    assert all(row["Nummer"] == "E-01" for row in _rows(out, "empfehlungen"))
+    reference = out["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]["listeDerDienstleister"]["content"][1]
+    assert reference["findingText"] == f"[{summary[0]['Nummer']}] {response['gruppen'][0]['zusammenfassung']}"
+    assert _model_decision(log)["status"] == "angewendet (E -> AG; Zusammenfassung)"
 
 
 # ----------------------------------------------------------------------------- structural guards

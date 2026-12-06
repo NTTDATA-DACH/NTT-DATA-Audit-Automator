@@ -9,8 +9,8 @@ the audit plan in chapter 4 the audit has already been scheduled by.
 
 Deterministic first, the model on the residual:
   * rows with identical text (after normalising) are duplicates by code;
-  * the model groups the semantic duplicates in ONE call over all rows of chapter 7.2 and
-    names the most comprehensive finding of each group; the checker re-judges the groups;
+  * the model groups semantic duplicates and qualifying recommendation summaries in ONE call
+    over all rows of chapter 7.2; the checker re-judges the groups;
   * code applies a group only at or above FINALIZER_CONFIDENCE_THRESHOLD and only with IDs
     it sent, closes a superseded finding of the previous audit with a reference to the
     newer one, drops a new finding contained in an existing one, renumbers the remaining
@@ -40,6 +40,7 @@ from src.constants import (
     FINALIZER_BASE,
     FINALIZER_CONFIDENCE_THRESHOLD,
     FINALIZER_MAX_NEW_PER_GROUP,
+    FINALIZER_MIN_RECOMMENDATIONS_FOR_AG,
     PROMPT_CONFIG_PATH,
     REPORT_FILE_PREFIX,
     RESULTS_BASE,
@@ -102,6 +103,8 @@ class Finding:
     open: bool                    # status does not say the finding is done
     row: Dict[str, Any]
     order: int                    # position over all tables, for stable sorting
+    aliases: List[str] = field(default_factory=list)
+    ag_summary: bool = False
     final_id: Optional[str] = None
     folded_into: Optional[str] = None   # key of the finding this one is dropped in favour of
     closed_by: Optional[str] = None     # key of the newer finding this previous one yields to
@@ -121,13 +124,16 @@ class Decision:
     konfidenz: float
     begruendung: str
     quelle: str                   # "deterministisch" | "modell"
+    art: str = "duplikat"
+    zusammenfassung: str = ""
     status: str = "offen"
     wirkung: List[str] = field(default_factory=list)
 
     def as_dict(self) -> Dict[str, Any]:
         return {
             "ids": self.ids, "behalten": self.behalten, "konfidenz": self.konfidenz,
-            "begruendung": self.begruendung, "quelle": self.quelle, "status": self.status,
+            "begruendung": self.begruendung, "quelle": self.quelle, "art": self.art,
+            "zusammenfassung": self.zusammenfassung, "status": self.status,
             "wirkung": self.wirkung,
         }
 
@@ -172,6 +178,11 @@ def deterministic_groups(findings: List[Finding]) -> List[Decision]:
     for members in by_text.values():
         if len(members) < 2:
             continue
+        if (len(members) >= FINALIZER_MIN_RECOMMENDATIONS_FOR_AG
+                and all(not member.previous and member.category == "E" for member in members)):
+            # Let the model decide whether these repeated recommendations indicate a structural
+            # problem; collapsing them here would hide the seven-item AG threshold.
+            continue
         keep = _oldest(members)
         current = [m for m in members if not m.previous]
         if current and len(current) < len(members) and len({m.category for m in members}) > 1:
@@ -200,8 +211,9 @@ def group_guard(members: List[Finding], keep: Finding) -> Optional[str]:
     duplicate. Across audits a changed category is a re-grading (yesterday's AG is only an E
     today, or the other way round); that is allowed, but the current finding must be the one
     kept, since the current grading applies and the previous one is closed with a reference to
-    it. Groups with many current findings are clusters as well. Each case is logged as
-    'manuell pruefen' and leaves the report untouched.
+    it. Semantic duplicate groups with many current findings are clusters as well. Each case
+    is logged as 'manuell pruefen' and leaves the report untouched; recommendation summaries
+    have a separate seven-item guard.
     """
     for previous, origin in ((True, "des vorherigen Audits"), (False, "des aktuellen Audits")):
         categories = sorted({m.category for m in members if m.previous == previous})
@@ -226,7 +238,9 @@ class ReportFinalizer:
         self.gcs_client = gcs_client
         self.ai_client = ai_client
         stage_config = load_asset_json(PROMPT_CONFIG_PATH)["stages"][STAGE_NAME]["duplikate"]
-        self.prompt_template: str = stage_config["prompt"]
+        self.prompt_template: str = "\n\n".join(filter(None, (
+            stage_config["prompt"], stage_config.get("ag_zusammenfassung", "")
+        )))
         self.schema = load_asset_json(stage_config["schema_path"])
         logging.info(f"Report Finalizer initialized (confidence threshold {FINALIZER_CONFIDENCE_THRESHOLD}).")
 
@@ -334,9 +348,11 @@ class ReportFinalizer:
                 confidence = float(group.get("konfidenz"))
             except (TypeError, ValueError):
                 confidence = 0.0
+            art = str(group.get("art") or "duplikat")
             decision = Decision(
                 ids=ids + unknown, behalten=str(group.get("behalten") or ""), konfidenz=confidence,
                 begruendung=str(group.get("begruendung") or ""), quelle="modell",
+                art=art, zusammenfassung=str(group.get("zusammenfassung") or "").strip(),
             )
             if unknown:
                 decision.status = f"verworfen: unbekannte IDs {unknown}"
@@ -344,6 +360,20 @@ class ReportFinalizer:
                 decision.status = "verworfen: weniger als zwei Feststellungen"
             elif keep is None or keep not in ids:
                 decision.status = "verworfen: 'behalten' ist keine ID der Gruppe"
+            elif art == "ag_zusammenfassung":
+                members = [findings_by_key[key] for key in ids]
+                if len(ids) < FINALIZER_MIN_RECOMMENDATIONS_FOR_AG:
+                    decision.status = (
+                        f"manuell pruefen: AG-Zusammenfassung unter {FINALIZER_MIN_RECOMMENDATIONS_FOR_AG} Empfehlungen"
+                    )
+                elif any(member.previous or member.category != "E" for member in members):
+                    decision.status = "manuell pruefen: AG-Zusammenfassung nur aus aktuellen Empfehlungen zulässig"
+                elif not decision.zusammenfassung:
+                    decision.status = "manuell pruefen: AG-Zusammenfassung ohne Zusammenfassungstext"
+                else:
+                    decision.behalten = keep
+            elif art != "duplikat":
+                decision.status = f"verworfen: unbekannte Gruppenart '{art}'"
             else:
                 decision.behalten = keep
                 guard = self._group_guard(ids, keep, findings_by_key)
@@ -387,6 +417,27 @@ class ReportFinalizer:
             if not members:
                 decision.status = "uebersprungen: alle Mitglieder bereits durch eine fruehere Gruppe aufgeloest"
                 continue
+            if decision.art == "ag_zusammenfassung":
+                summary_members = [keep, *members]
+                if len(summary_members) < FINALIZER_MIN_RECOMMENDATIONS_FOR_AG:
+                    decision.status = (
+                        f"manuell pruefen: AG-Zusammenfassung unter "
+                        f"{FINALIZER_MIN_RECOMMENDATIONS_FOR_AG} aktiven Empfehlungen"
+                    )
+                    continue
+                if any(member.previous or member.category != "E" for member in summary_members):
+                    decision.status = "manuell pruefen: AG-Zusammenfassung nur aus aktuellen Empfehlungen zulässig"
+                    continue
+                if not decision.zusammenfassung:
+                    decision.status = "manuell pruefen: AG-Zusammenfassung ohne Zusammenfassungstext"
+                    continue
+                keep.aliases.append(keep.description)
+                keep.category = "AG"
+                keep.description = decision.zusammenfassung
+                keep.row.pop("Beschreibung der Empfehlung", None)
+                keep.row["Beschreibung der Abweichung"] = decision.zusammenfassung
+                keep.ag_summary = True
+                decision.wirkung.append("Empfehlungen zu einer strukturellen AG zusammengefasst")
             if keep_key != decision.behalten:
                 decision.wirkung.append(f"'{decision.behalten}' ist bereits in '{keep_key}' aufgegangen; diese wird behalten")
             for member in members:
@@ -402,7 +453,10 @@ class ReportFinalizer:
                         keep.row["Status"] = f"Offen (erneut festgestellt, Kapitel {chapter})"
                         decision.wirkung.append(f"{keep_key}: Status auf 'Offen (erneut festgestellt, Kapitel {chapter})' gesetzt")
             regraded = sorted({m.category for m in members if m.previous and m.category != keep.category})
-            decision.status = f"angewendet (Neubewertung {regraded[0]} -> {keep.category})" if regraded else "angewendet"
+            if decision.art == "ag_zusammenfassung":
+                decision.status = "angewendet (E -> AG; Zusammenfassung)"
+            else:
+                decision.status = f"angewendet (Neubewertung {regraded[0]} -> {keep.category})" if regraded else "angewendet"
 
     @staticmethod
     def _close_not_refound(response: Dict[str, Any], findings_by_key: Dict[str, Finding]) -> Tuple[List[str], List[str]]:
@@ -475,7 +529,8 @@ class ReportFinalizer:
         """Writes the final number into every Feststellung item outside chapter 7."""
         by_text: Dict[str, List[Finding]] = {}
         for f in findings:
-            by_text.setdefault(normalize_text(f.description), []).append(f)
+            for description in (f.description, *f.aliases):
+                by_text.setdefault(normalize_text(description), []).append(f)
         references, unmatched = [], []
 
         def match(category: str, text: str) -> Tuple[Optional[Finding], str]:
@@ -512,7 +567,11 @@ class ReportFinalizer:
                             logging.warning(f"No chapter 7.2 row matches the Feststellung at {path}; its number stays open.")
                         else:
                             final_id = self._final_id_of(findings_by_key, finding.key)
-                            node["findingText"] = f"[{final_id}] {text}"
+                            survivor = finding
+                            while survivor.folded_into or survivor.closed_by:
+                                survivor = findings_by_key[survivor.folded_into or survivor.closed_by]
+                            referenced_text = survivor.description if survivor.ag_summary else text
+                            node["findingText"] = f"[{final_id}] {referenced_text}"
                             references.append({"path": path, "finding": finding.key, "final_id": final_id, "match": how})
                     return
                 for k, v in node.items():
