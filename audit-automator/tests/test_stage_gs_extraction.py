@@ -5,6 +5,7 @@ ground-truth mapper are replaced by recorders. Importing the stage needs google-
 PyMuPDF (package-level imports); skip cleanly if either is absent.
 """
 import asyncio
+import copy
 import io
 import json
 import types
@@ -17,7 +18,7 @@ openpyxl = pytest.importorskip("openpyxl")
 
 from src.audit.stages.gs_extraction.sheet_parser import SHEET_PARSER_VERSION
 from src.audit.stages.stage_gs_check_extraction import GrundschutzCheckExtractionRunner
-from src.constants import EXTRACTED_CHECK_DATA_PATH
+from src.constants import EXTRACTED_CHECK_DATA_PATH, GROUND_TRUTH_MAP_PATH, INFORMATIONSVERBUND_KUERZEL
 
 SYSTEM_MAP = {"zielobjekte": [{"kuerzel": "S001", "name": "Fileserver"}], "baustein_to_zielobjekt_mapping": {"SYS.1.1": ["S001"]}}
 
@@ -49,6 +50,9 @@ class FakeGcs:
     async def upload_from_string_async(self, content, destination_blob_name, content_type="application/json"):
         self.uploads[destination_blob_name] = content
 
+    async def write_json_async(self, data, destination_blob_name):
+        self.uploads[destination_blob_name] = json.dumps(data)
+
 
 class FakeRag:
     def __init__(self, names):
@@ -69,7 +73,7 @@ def _runner(gcs, rag):
 
     async def ground_truth(force_overwrite):
         calls.append("ground_truth")
-        return SYSTEM_MAP
+        return copy.deepcopy(SYSTEM_MAP)
 
     async def pdf_step(*args, **kwargs):
         calls.append("pdf_step")
@@ -173,3 +177,44 @@ def test_controller_skip_check_knows_about_the_parser_version():
     assert GrundschutzCheckExtractionRunner.is_extraction_current(gcs) is True
     gcs.uploads[EXTRACTED_CHECK_DATA_PATH] = json.dumps({"quelle": {"verfahren": "document-ai"}})  # the PDF path has no version
     assert GrundschutzCheckExtractionRunner.is_extraction_current(gcs) is True
+
+
+def test_the_sheet_mapping_completes_the_system_map():
+    # The A.3 extraction knows only SYS.1.1 -> S001; the A.4 also checks ISMS.1 on the
+    # Informationsverbund and SYS.1.1 on a second server. Chapter 4.1 may only plan pairs
+    # the map contains, so the map must carry them.
+    rows = [["Informationsverbund:", "Musterverbund"], ["Datum:", "07.10.2026"],
+            [None, "ISMS.1", "Sicherheitsmanagement"], [None, "ISMS.1.A1", "Übernahme der Gesamtverantwortung"],
+            [None, "Umsetzungsstatus:", "Ja"],
+            ["Fileserver"], [None, "SYS.1.1.A1", "Geeignete Aufstellung"], [None, "Umsetzungsstatus:", "Ja"],
+            ["S002 Mailserver"], [None, "SYS.1.1.A1", "Geeignete Aufstellung"], [None, "Umsetzungsstatus:", "Nein"]]
+    gcs = FakeGcs({"source_documents/A.4.xlsx": _xlsx_bytes(rows)})
+    runner, _ = _runner(gcs, FakeRag(["source_documents/A.4.xlsx"]))
+    asyncio.run(runner.run(force_overwrite=True))
+
+    saved = json.loads(gcs.uploads[GROUND_TRUTH_MAP_PATH])
+    assert saved["baustein_to_zielobjekt_mapping"] == {
+        "SYS.1.1": ["S001", "S002"],
+        "ISMS.1": [INFORMATIONSVERBUND_KUERZEL],
+    }
+    assert saved["zielobjekte"] == SYSTEM_MAP["zielobjekte"]
+
+
+def test_a_complete_system_map_is_not_rewritten():
+    gcs = FakeGcs({"source_documents/A.4.xlsx": _xlsx_bytes(SHEET_ROWS)})
+    runner, _ = _runner(gcs, FakeRag(["source_documents/A.4.xlsx"]))
+    asyncio.run(runner.run(force_overwrite=True))
+    assert GROUND_TRUTH_MAP_PATH not in gcs.uploads  # SYS.1.1 -> S001 was already mapped
+
+
+def test_a_reused_extraction_still_completes_the_system_map():
+    # The map may be regenerated while the stored extraction is current: merge from the stored data.
+    gcs = FakeGcs({"source_documents/A.4.xlsx": _xlsx_bytes(SHEET_ROWS)})
+    gcs.uploads[EXTRACTED_CHECK_DATA_PATH] = json.dumps({
+        "anforderungen": [{"id": "ORP.1.A1", "zielobjekt_kuerzel": INFORMATIONSVERBUND_KUERZEL}],
+        "quelle": {"verfahren": "spreadsheet-parser", "parser_version": SHEET_PARSER_VERSION},
+    })
+    runner, _ = _runner(gcs, FakeRag(["source_documents/A.4.xlsx"]))
+    asyncio.run(runner.run(force_overwrite=False))
+    saved = json.loads(gcs.uploads[GROUND_TRUTH_MAP_PATH])
+    assert saved["baustein_to_zielobjekt_mapping"]["ORP.1"] == [INFORMATIONSVERBUND_KUERZEL]

@@ -137,3 +137,18 @@ def test_without_a_mapping_the_plan_is_taken_as_is():
     runner = _runner("Zertifizierungsaudit", [{"rows": rows}], ground_truth={})
     assert _plan(runner, "auswahlBausteineErstRezertifizierung") == rows
     assert len(runner.ai_client.calls) == 1
+
+
+def test_process_layer_baustein_may_point_at_a_mapped_zielobjekt():
+    ground_truth = dict(GROUND_TRUTH, baustein_to_zielobjekt_mapping={**GROUND_TRUTH["baustein_to_zielobjekt_mapping"], "OPS.1.1.3": ["SRV-01"]})
+    runner = _runner("Zertifizierungsaudit", [], ground_truth=ground_truth)
+    assert runner._plan_violations([_row("OPS.1.1.3 Patch- und Änderungsmanagement", "SRV-01")]) == []
+
+
+def test_ground_truth_mapping_prompt_keeps_the_process_layers():
+    # Chapter 4.1 may only pair a Baustein with a Zielobjekt the mapping lists; a mapping
+    # without the process layers leaves the model no legal answer for them.
+    with open(PROMPT_CONFIG_PATH, encoding="utf-8") as f:
+        prompt = json.load(f)["stages"]["Chapter-3-Ground-Truth"]["extract_baustein_mappings"]["prompt"]
+    assert "Ignore Bausteine" not in prompt
+    assert "'Informationsverbund'" in prompt

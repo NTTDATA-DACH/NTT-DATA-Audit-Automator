@@ -43,7 +43,8 @@ from .zielobjekt_index import canonical_kuerzel, normalize_key, zielobjekte_from
 
 # Bump when the parse of the same sheet changes meaning (Zielobjekt identity, fields). The
 # extraction stage re-parses a stored result written by an older version instead of reusing it.
-SHEET_PARSER_VERSION = 2
+# 3: the parsed Baustein-to-Zielobjekt mapping is merged into the system structure map.
+SHEET_PARSER_VERSION = 3
 
 # "ISMS.1.A1  Titel" / "ISMS.1.A1" alone (title in the next cell). Checked before the Baustein
 # pattern, which would otherwise match the "ISMS.1" prefix of a requirement ID.
