@@ -336,3 +336,27 @@ def test_reconcile_refuses_a_rewrite_that_would_collide_in_the_sheet():
     system_map = {"zielobjekte": [{"kuerzel": "S002", "name": "Fileserver"}]}  # the map's S002 is a different object
     assert reconcile_zielobjekte(anforderungen, system_map) == 0
     assert [a["zielobjekt_kuerzel"] for a in anforderungen] == ["S001", "S002"]
+
+
+def test_the_requirement_status_wins_over_the_status_of_an_attached_massnahme():
+    """A verinice export may list a Maßnahme below its requirement with its own label rows."""
+    rows = [
+        ["Datum:", "07.10.2026"],
+        ["S-007", None, None, "Sprungserver"],
+        [None, "SYS.1.2.3", "Windows Server"],
+        [None, "SYS.1.2.3.A1", None, "Planung von Windows Server"],
+        [None, "Umsetzungsstatus:", "Ja"],
+        [None, "Umsetzungserläuterung:", "Gehärtet nach CIS Benchmark."],
+        [None, "Letzte Prüfung:", "01.09.2026"],
+        [None, "Maßnahme", "Härtungsrichtlinie für Windows Server"],
+        [None, "Umsetzungsstatus:", "teilweise"],
+        [None, "Umsetzungserläuterung:", "Richtlinie im Entwurf."],
+        [None, "Letzte Prüfung:", "15.03.2026"],
+        [None, "SYS.1.2.3.A2", None, "Planung der Windows-Server-Nutzung"],
+        [None, "Umsetzungsstatus:", "nicht umgesetzt"],
+    ]
+    a1, a2 = parse_rows(rows)["anforderungen"]
+    assert (a1["umsetzungsstatus"], a1["umsetzungserlaeuterung"], a1["datumLetztePruefung"]) == (
+        "Ja", "Gehärtet nach CIS Benchmark.", "2026-09-01")
+    # The next requirement starts afresh.
+    assert (a2["id"], a2["umsetzungsstatus"], a2["datumLetztePruefung"]) == ("SYS.1.2.3.A2", "Nein", "2026-10-07")

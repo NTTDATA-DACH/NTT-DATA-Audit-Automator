@@ -29,6 +29,10 @@ differently shows up as "0 requirements" in the log and fails the stage, never a
 * The rows below a requirement are label/value pairs: "Umsetzungsstatus:",
   "Umsetzungserläuterung:" and, if the tool exports one, a check date ("Letzte Prüfung").
   "Umsetzung bis" is a target date, not a check date, and is ignored.
+* The first status, explanation and check-date row of a requirement are its own. A GRC tool
+  (verinice) may list a Maßnahme attached to the requirement below it with a status row of its
+  own; a later row of the same kind never overwrites the requirement's value, because the
+  status of the Anforderung wins over that of an attached Maßnahme.
 * A value sits in the first non-empty cell after its label. A requirement without a check
   date gets the document date from the info block.
 """
@@ -43,7 +47,7 @@ from .zielobjekt_index import canonical_kuerzel, normalize_key, zielobjekte_from
 
 # Bump when the parse of the same sheet changes meaning (Zielobjekt identity, fields). The
 # extraction stage re-parses a stored result written by an older version instead of reusing it.
-SHEET_PARSER_VERSION = 2
+SHEET_PARSER_VERSION = 3
 
 # "ISMS.1.A1  Titel" / "ISMS.1.A1" alone (title in the next cell). Checked before the Baustein
 # pattern, which would otherwise match the "ISMS.1" prefix of a requirement ID.
@@ -199,6 +203,7 @@ def parse_rows(rows: Iterable[Sequence[Any]]) -> Dict[str, Any]:
     anforderungen: List[Dict[str, Any]] = []
     current_zo: Optional[Tuple[str, str]] = None
     current: Optional[Dict[str, Any]] = None
+    seen_labels: set = set()  # label kinds the current requirement already took a value from
 
     for row_no, row in enumerate(rows, start=1):
         cells = [_cell_text(c) for c in row]
@@ -222,6 +227,7 @@ def parse_rows(rows: Iterable[Sequence[Any]]) -> Dict[str, Any]:
                 "zielobjekt_name": name,
             }
             anforderungen.append(current)
+            seen_labels = set()
             continue
 
         if _BAUSTEIN_RE.match(first):
@@ -245,6 +251,9 @@ def parse_rows(rows: Iterable[Sequence[Any]]) -> Dict[str, Any]:
             continue
 
         if current is not None:
+            if kind in seen_labels:
+                continue  # a later row of the same kind belongs to an attached Maßnahme
+            seen_labels.add(kind)
             if kind == "status":
                 current["umsetzungsstatus"] = normalize_status(value)
             elif kind == "erlaeuterung":

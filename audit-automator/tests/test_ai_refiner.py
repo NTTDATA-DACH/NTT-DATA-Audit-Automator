@@ -114,3 +114,16 @@ def test_batch_prompt_equals_standard_prompt():
     expected = refiner._build_chunk_prompt(chunk, 0, 1, TEMPLATE)
     asyncio.run(refiner._run_batch({"X": [_blocks(2)]}, TEMPLATE, SCHEMA))
     assert ai.batch_items == {"X#0": expected}
+
+
+def test_refine_prompt_and_schema_let_the_requirement_status_win_over_an_attached_massnahme():
+    """verinice prints attached Maßnahmen with their own status below a requirement; the requirement's wins."""
+    with open("assets/json/prompt_config.json", encoding="utf-8") as f:
+        refine_config = json.load(f)["stages"]["Chapter-3"]["refine_layout_parser_group"]
+    assert "Attached Maßnahmen" in refine_config["prompt"]
+    assert "never from an attached Maßnahme" in refine_config["prompt"]
+    refine_config["prompt"].format(zielobjekt_blocks_json="[]")  # the rule adds no stray placeholder
+    with open(refine_config["schema_path"], encoding="utf-8") as f:
+        fields = json.load(f)["properties"]["anforderungen"]["items"]["properties"]
+    for field in ("umsetzungsstatus", "umsetzungserlaeuterung", "datumLetztePruefung"):
+        assert "attached Maßnahme" in fields[field]["description"]

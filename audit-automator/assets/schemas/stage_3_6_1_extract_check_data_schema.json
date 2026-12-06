@@ -20,16 +20,16 @@
           },
           "umsetzungsstatus": {
             "type": "string",
-            "description": "The implementation status. Map the document's wording onto exactly one of these four values, including the given capitalisation.",
+            "description": "The implementation status of the requirement itself. Map the document's wording onto exactly one of these four values, including the given capitalisation. If a Maßnahme (safeguard) attached to the requirement carries its own status, the requirement's status wins; never take the status of an attached Maßnahme.",
             "enum": ["Ja", "Nein", "teilweise", "entbehrlich"]
           },
           "umsetzungserlaeuterung": {
             "type": "string",
-            "description": "The full text of the implementation explanation."
+            "description": "The full text of the implementation explanation of the requirement itself, not that of an attached Maßnahme."
           },
           "datumLetztePruefung": {
             "type": "string",
-            "description": "The date of the last check, extracted as seen in the document. The fallback for a missing date is '1970-01-01'."
+            "description": "The date of the last check of the requirement itself (not of an attached Maßnahme), extracted as seen in the document. The fallback for a missing date is '1970-01-01'."
           },
           "pagenumber": {
             "type": "integer",
