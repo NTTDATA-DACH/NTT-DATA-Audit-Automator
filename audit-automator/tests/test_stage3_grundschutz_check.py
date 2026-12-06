@@ -287,3 +287,14 @@ def test_summary_prompts_see_list_findings_too():
         {"c": {"finding": {"category": "OK", "description": "passt"}}},
     ])
     assert text == "- [AG]: fehlt\n- [E]: empfohlen"
+
+
+def test_informationsverbund_kuerzel_resolves_to_the_pdf_paths_verbund_entry():
+    """The mapping names the Informationsverbund by the fixed Kürzel; the PDF extraction
+    labels its requirements with the A.1 entry (first in the map)."""
+    anforderungen = [_anforderung("ISMS.1.A1", "Ja", kuerzel="IV-01", name="Musterverbund")]
+    ground_truth = {"zielobjekte": [{"kuerzel": "IV-01", "name": "Musterverbund"}],
+                    "baustein_to_zielobjekt_mapping": {"ISMS.1": ["Informationsverbund"]},
+                    "informationsverbund_name": "Musterverbund"}
+    result = _run(_runner_with_check(anforderungen, ground_truth=ground_truth))
+    assert not [f for f in _findings(result) if "keine Anforderungen" in f["description"]]

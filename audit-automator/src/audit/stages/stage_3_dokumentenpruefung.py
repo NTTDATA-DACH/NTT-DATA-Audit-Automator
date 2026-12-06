@@ -23,7 +23,7 @@ from src.audit.stages.gs_extraction.anforderung_fields import (
 from src.audit.stages.gs_extraction.zielobjekt_index import ZielobjektIndex
 from src.audit.stages.targeted_questions import finding_payload, list_requirement_ids, record_targeted_answer
 from src.audit.async_utils import gather_resilient
-from src.constants import EXTRACTED_CHECK_DATA_PATH, GROUND_TRUTH_MAP_PATH, PROMPT_CONFIG_PATH
+from src.constants import EXTRACTED_CHECK_DATA_PATH, GROUND_TRUTH_MAP_PATH, INFORMATIONSVERBUND_KUERZEL, PROMPT_CONFIG_PATH
 
 class Chapter3Runner:
     """
@@ -250,12 +250,20 @@ class Chapter3Runner:
             if z.get("kuerzel"):
                 map_names.setdefault(str(z["kuerzel"]).strip(), []).append(str(z.get("name") or "").strip())
         mapped = {k for k_list in ground_truth_map.get("baustein_to_zielobjekt_mapping", {}).values() for k in k_list}
+        # The mapping names the Informationsverbund by the fixed Kürzel; the PDF extraction labels
+        # it with the A.1 entry (listed first in the map) or the Verbund's name.
+        verbund_keys = [ground_truth_map.get("informationsverbund_name")]
+        if ground_truth_map.get("zielobjekte"):
+            verbund_keys += [ground_truth_map["zielobjekte"][0].get(f) for f in ("kuerzel", "name")]
 
         missing = []
         for kuerzel in sorted(mapped):
             candidates = index.resolve(kuerzel)
             for name in map_names.get(kuerzel, []):
                 candidates |= index.resolve(name)
+            if kuerzel == INFORMATIONSVERBUND_KUERZEL:
+                for key in verbund_keys:
+                    candidates |= index.resolve(key)
             if not candidates & checked:
                 names = [n for n in map_names.get(kuerzel, []) if n]
                 missing.append(f"{kuerzel} ({', '.join(names)})" if names else kuerzel)
