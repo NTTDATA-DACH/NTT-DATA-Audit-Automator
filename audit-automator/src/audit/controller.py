@@ -19,6 +19,7 @@ from src.audit.stages.stage_5_vor_ort_audit import Chapter5Runner
 from src.audit.stages.stage_7_anhang import Chapter7Runner
 from src.audit.stages.stage_gs_check_extraction import GrundschutzCheckExtractionRunner
 from src.audit.staleness import stale_inputs
+from src.audit.finding_sources import section_number, source_key
 
 class AuditController:
     """Orchestrates the entire staged audit process with lazy initialization of runners."""
@@ -87,8 +88,12 @@ class AuditController:
         return converted
 
     @staticmethod
-    def _process_new_finding(finding: Dict[str, Any], stage_name: str) -> Dict[str, Any]:
-        """Converts a newly generated finding; the ID is assigned when it is persisted."""
+    def _process_new_finding(finding: Dict[str, Any], stage_name: str, key_path: Tuple[str, ...] = ()) -> Dict[str, Any]:
+        """Converts a newly generated finding; the ID is assigned when it is persisted.
+
+        `key_path` is where the finding sits in the stage result: it names the subchapter
+        for "Quelle (Kapitel)" and lets the report generator find the finding's number again.
+        """
         category = finding.get("category")
         if category not in ("AG", "AS", "E"):
             # The ID is built from the category, so a missing one would produce
@@ -97,40 +102,46 @@ class AuditController:
             logging.warning(f"Finding from {stage_name} has an unusable category {category!r}; recording it as 'AG'.")
             category = "AG"
         logging.info(f"Collected new finding from {stage_name}: {category}")
-        return {
+        processed = {
             "category": category,
             "description": finding.get("description"),
-            "source_chapter": stage_name.replace('Chapter-', '')
+            "source_chapter": section_number(stage_name, key_path),
+            "stage": stage_name,
+            "source_key": source_key(key_path),
         }
+        if finding.get("short_title"):
+            processed["short_title"] = finding["short_title"]
+        return processed
 
-    def _extract_findings_recursive(self, data: Any) -> List[Dict[str, Any]]:
+    def _extract_findings_recursive(self, data: Any, key_path: Tuple[str, ...] = ()) -> List[Tuple[Dict[str, Any], Tuple[str, ...]]]:
         """
         Recursively traverses a data structure to find all structured `finding` objects.
-        Returns a flat list of all findings discovered. This method does NOT handle
-        the `all_findings` key from Scan-Report, as that is handled separately.
+        Returns a flat list of (finding, key path of the section holding it) pairs. This
+        method does NOT handle the `all_findings` key from Scan-Report, as that is handled
+        separately.
         """
         found = []
         if isinstance(data, dict):
             if 'finding' in data and isinstance(data['finding'], dict):
                 finding_obj = data['finding']
                 if finding_obj and finding_obj.get('category') != 'OK':
-                    found.append(finding_obj)
+                    found.append((finding_obj, key_path))
             # A section with several deficiencies lists them as `findings`: each becomes its
             # own row in chapter 7.2, with its own number.
             if isinstance(data.get('findings'), list):
                 found.extend(
-                    f for f in data['findings']
+                    (f, key_path) for f in data['findings']
                     if isinstance(f, dict) and f.get('category') and f.get('category') != 'OK'
                 )
 
             for key, value in data.items():
                 if key == 'findings' and isinstance(value, list):
                     continue
-                found.extend(self._extract_findings_recursive(value))
+                found.extend(self._extract_findings_recursive(value, key_path + (str(key),)))
         
         elif isinstance(data, list):
             for item in data:
-                found.extend(self._extract_findings_recursive(item))
+                found.extend(self._extract_findings_recursive(item, key_path))
         
         return found
 
@@ -155,9 +166,20 @@ class AuditController:
 
         # Standard recursive search for newly generated findings
         return [
-            self._process_new_finding(finding, stage_name)
-            for finding in self._extract_findings_recursive(result_data)
+            self._process_new_finding(finding, stage_name, key_path)
+            for finding, key_path in self._extract_findings_recursive(result_data)
         ]
+
+    @staticmethod
+    def _stage_of(finding: Dict[str, Any]) -> str:
+        """The stage a stored finding came from; files written before `stage` was recorded
+        only carry the chapter number in `source_chapter`."""
+        if finding.get("stage"):
+            return finding["stage"]
+        source = str(finding.get("source_chapter", ""))
+        if source.startswith("Previous Audit"):
+            return "Scan-Report"
+        return f"Chapter-{source}"
 
     def _save_stage_findings(self, stage_name: str, stage_findings: List[Dict[str, Any]]) -> None:
         """
@@ -175,10 +197,7 @@ class AuditController:
         except Exception as e:
             logging.warning(f"Could not load or parse existing findings file: {e}. Starting with an empty list.")
 
-        if stage_name == "Scan-Report":
-            kept = [f for f in current_findings if not str(f.get("source_chapter", "")).startswith("Previous Audit")]
-        else:
-            kept = [f for f in current_findings if f.get("source_chapter") != stage_name.replace('Chapter-', '')]
+        kept = [f for f in current_findings if self._stage_of(f) != stage_name]
 
         counters = defaultdict(int)
         for finding in kept + stage_findings:

@@ -27,6 +27,10 @@
         "description": {
           "type": "string",
           "description": "A detailed description of the finding."
+        },
+        "short_title": {
+          "type": "string",
+          "description": "Kurztitel der Feststellung auf Deutsch (höchstens etwa zehn Wörter, ohne Beleg), z. B. 'Netzplan ohne Kommunikationsverbindungen'. Der Bericht nennt ihn im Kapitel neben der Nummer; die vollständige Beschreibung steht nur in der Tabelle in Kapitel 7.2. Leer bei 'OK'."
         }
       },
       "required": ["category", "description"]

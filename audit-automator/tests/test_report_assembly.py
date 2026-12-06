@@ -123,6 +123,56 @@ def test_findings_list_expands_the_single_template_finding_item_in_place():
     assert schema_validate(report) is True
 
 
+def test_feststellung_names_the_number_and_short_title_when_the_finding_was_stored():
+    """The full text is in chapter 7.2 only; the chapter carries '[AG-3] <Kurztitel>'."""
+    generator = _generator("Zertifizierungsaudit")
+    generator._finding_index = ReportGenerator._index_findings([
+        {"id": "AG-3", "category": "AG", "description": "Zielobjekte fehlen im A.4. Belegt in Tabelle 2.",
+         "stage": "Chapter-3", "source_key": "detailsZumItGrundschutzCheck", "source_chapter": "3.6.1"},
+        {"id": "E-1", "category": "E", "description": "Kürzel nicht eindeutig.",
+         "stage": "Chapter-3", "source_key": "detailsZumItGrundschutzCheck", "source_chapter": "3.6.1"},
+    ])
+    report = _load_template()
+    generator._populate_chapter_3(report, {"detailsZumItGrundschutzCheck": {
+        "answers": [True] * 5,
+        "findings": [
+            {"category": "AG", "description": "Zielobjekte fehlen im A.4. Belegt in Tabelle 2.", "short_title": "Zielobjekte fehlen"},
+            {"category": "E", "description": "Kürzel nicht eindeutig."},
+            {"category": "AG", "description": "Nicht im Findings-File."},
+        ],
+    }})
+    findings = [item["findingText"] for item in _details_361(report) if item["type"] == "finding"]
+    # Without a short title the first sentence stands in; an unknown finding keeps its full text.
+    assert findings == ["[AG-3] Zielobjekte fehlen", "[E-1] Kürzel nicht eindeutig.", "[AG] Nicht im Findings-File."]
+    assert schema_validate(report) is True
+
+
+def test_chapter_5_feststellung_names_the_number_of_its_stored_finding():
+    generator = _generator("Zertifizierungsaudit")
+    generator._finding_index = ReportGenerator._index_findings([
+        {"id": "AG-7", "category": "AG", "description": "RA.1.A2 ist nur teilweise umgesetzt.",
+         "stage": "Chapter-5", "source_key": "risikoanalyseA5.zusammenfassungDerRisikoanalyse"},
+    ])
+    report = _load_template()
+    generator._populate_chapter_5(report, {"risikoanalyseA5": {"zusammenfassungDerRisikoanalyse": {
+        "answers": [True, None, False, True],
+        "findings": [{"category": "AG", "description": "RA.1.A2 ist nur teilweise umgesetzt.", "short_title": "RA.1.A2 teilweise"}],
+    }}})
+    content = report["bsiAuditReport"]["vorOrtAudit"]["risikoanalyseA5"]["zusammenfassungDerRisikoanalyse"]["content"]
+    assert [item["findingText"] for item in content if item["type"] == "finding"] == ["[AG-7] RA.1.A2 teilweise"]
+
+
+def test_chapter_7_2_keeps_the_full_description_and_the_subchapter():
+    report = _load_template()
+    _generator("Zertifizierungsaudit")._populate_chapter_7_findings(report, [
+        {"id": "AG-3", "category": "AG", "description": "Zielobjekte fehlen im A.4. Belegt in Tabelle 2.",
+         "short_title": "Zielobjekte fehlen", "source_chapter": "3.6.1"},
+    ])
+    rows = report["bsiAuditReport"]["anhang"]["abweichungenUndEmpfehlungen"]["geringfuegigeAbweichungen"]["table"]["rows"]
+    assert rows[0]["Beschreibung der Abweichung"] == "Zielobjekte fehlen im A.4. Belegt in Tabelle 2."
+    assert rows[0]["Quelle (Kapitel)"] == "3.6.1"
+
+
 def test_single_finding_keeps_the_template_label():
     report = _load_template()
     _generator("Zertifizierungsaudit")._populate_chapter_3(report, {"detailsZumItGrundschutzCheck": {

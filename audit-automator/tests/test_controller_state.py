@@ -260,8 +260,38 @@ def test_a_findings_list_yields_one_row_per_finding():
 
     stored = _stored_findings(gcs)
     assert [(f["id"], f["description"], f["source_chapter"]) for f in stored] == [
-        ("AG-1", "Zielobjekte fehlen", "3"), ("E-1", "Kürzel nicht eindeutig", "3"),
+        ("AG-1", "Zielobjekte fehlen", "3.6.1"), ("E-1", "Kürzel nicht eindeutig", "3.6.1"),
     ]
+
+
+def test_a_finding_records_its_subchapter_stage_section_and_short_title():
+    """'Quelle (Kapitel)' names the subchapter from the template, not just the chapter, and
+    the generator finds the finding's number again by stage and section key."""
+    gcs = _FakeGcsClient()
+    controller = _controller(gcs)
+    _install_stage(controller, "Chapter-3", {"bereinigterNetzplan": {
+        "answers": [False, True],
+        "finding": {"category": "AG", "description": "Der Netzplan ist veraltet.", "short_title": "Netzplan veraltet"},
+    }})
+    _install_stage(controller, "Chapter-5", {"risikoanalyseA5": {"zusammenfassungDerRisikoanalyse": {
+        "answers": [True], "findings": [{"category": "E", "description": "RA.1.A2 nur teilweise."}],
+    }}})
+
+    asyncio.run(controller.run_single_stage("Chapter-3", force_overwrite=True))
+    asyncio.run(controller.run_single_stage("Chapter-5", force_overwrite=True))
+
+    stored = {f["id"]: f for f in _stored_findings(gcs)}
+    assert stored["AG-1"]["source_chapter"] == "3.3.2"
+    assert stored["AG-1"]["stage"] == "Chapter-3"
+    assert stored["AG-1"]["source_key"] == "bereinigterNetzplan"
+    assert stored["AG-1"]["short_title"] == "Netzplan veraltet"
+    assert stored["E-1"]["source_chapter"] == "5.6.1"
+    assert stored["E-1"]["source_key"] == "risikoanalyseA5.zusammenfassungDerRisikoanalyse"
+    assert "short_title" not in stored["E-1"]
+
+    # Re-running Chapter-3 replaces its own findings only, although the subchapter numbers differ.
+    asyncio.run(controller.run_single_stage("Chapter-3", force_overwrite=True))
+    assert sorted(f["id"] for f in _stored_findings(gcs)) == ["AG-1", "E-1"]
 
 
 def test_a_reused_stage_result_older_than_its_input_is_flagged(caplog):

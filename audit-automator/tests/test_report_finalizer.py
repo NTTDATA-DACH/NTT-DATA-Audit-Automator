@@ -203,6 +203,31 @@ def test_chapter_text_with_a_changed_word_still_matches_by_similarity():
     assert any(r["match"].startswith("aehnlich") for r in log["chapter_references"])
 
 
+def test_chapter_item_with_number_and_short_title_matches_its_row_by_number():
+    """The generator writes '[AG-191] <Kurztitel>'; the full text is only in chapter 7.2."""
+    report = _report()
+    dp = report["bsiAuditReport"]["dokumentenpruefung"]
+    dp["strukturanalyseA1"]["stichprobenDokuStrukturanalyse"]["content"][1]["findingText"] = "[AG-191] Netzplan nicht synchron"
+    out, log, _, _ = _finalize(report, NO_GROUPS)
+    text = out["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]["stichprobenDokuStrukturanalyse"]["content"][1]["findingText"]
+    assert text == "[AG-102] Netzplan nicht synchron"
+    assert any(r["finding"] == "AG-191" and r["match"] == "nummer" for r in log["chapter_references"])
+    assert log["counts"]["chapter_unmatched"] == 0
+
+
+def test_chapter_item_number_follows_a_dropped_finding_to_the_one_it_was_folded_into():
+    report = _report()
+    dp = report["bsiAuditReport"]["dokumentenpruefung"]
+    dp["strukturanalyseA1"]["stichprobenDokuStrukturanalyse"]["content"][1]["findingText"] = "[AG-191] Netzplan nicht synchron"
+    response = {"gruppen": [{
+        "ids": ["AG-85", "AG-191"], "behalten": "AG-85", "konfidenz": 0.95,
+        "begruendung": "Beide bemängeln den doppelt vergebenen Bezeichner NET-07.",
+    }]}
+    out, _, _, _ = _finalize(report, response)
+    text = out["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]["stichprobenDokuStrukturanalyse"]["content"][1]["findingText"]
+    assert text == "[AG-85] Netzplan nicht synchron"
+
+
 # ----------------------------------------------------------------------------- model groups
 def test_new_finding_contained_in_previous_one_is_dropped_and_its_chapter_points_to_the_old_number():
     response = {"gruppen": [{

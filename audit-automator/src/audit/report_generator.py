@@ -4,7 +4,7 @@ import json
 import asyncio
 from google.cloud.exceptions import NotFound
 from jsonschema import validate, ValidationError, SchemaError
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime
 
 from src.assets_loader import load_asset_json
@@ -12,6 +12,7 @@ from src.config import AppConfig
 from src.clients.gcs_client import GcsClient
 from src.constants import ALL_FINDINGS_PATH, RESULTS_BASE, STAGE_RESULTS_PATH, REPORT_SCHEMA_PATH
 from src.audit.staleness import stale_inputs
+from src.audit.finding_sources import feststellung_reference
 
 class ReportGenerator:
     """Assembles the final audit report from individual stage stubs."""
@@ -19,6 +20,9 @@ class ReportGenerator:
     STAGES_TO_AGGREGATE = ["Scan-Report", "Chapter-1", "Chapter-3", "Chapter-4", "Chapter-5", "Chapter-7"]
     # The AUDIT_TYPE value of a (re-)certification audit; the same name keys Chapter4Runner.BAUSTEIN_SECTIONS.
     CERTIFICATION_AUDIT_TYPE = "Zertifizierungsaudit"
+    # (stage, source_key) -> the stored findings of that section, in order; filled from the
+    # central findings file by assemble_report so the Feststellungen can name their numbers.
+    _finding_index: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
 
     def __init__(self, config: AppConfig, gcs_client: GcsClient):
         self.config = config
@@ -111,6 +115,8 @@ class ReportGenerator:
         Main method to assemble the final report.
         """
         report = self._load_local_report_template()
+        all_findings = self._load_all_findings()
+        self._finding_index = self._index_findings(all_findings)
 
         stage_read_tasks = [self.gcs_client.read_json_async(STAGE_RESULTS_PATH.format(stage_name=s)) for s in self.STAGES_TO_AGGREGATE]
         stage_results = await asyncio.gather(*stage_read_tasks, return_exceptions=True)
@@ -137,7 +143,7 @@ class ReportGenerator:
                 self._populate_report(report, stage_name, stage_data)
         
         # Populate the final aggregated findings last.
-        self._populate_chapter_7_findings(report)
+        self._populate_chapter_7_findings(report, all_findings)
 
         # Fast structural gate, then full JSON Schema validation (see the two
         # helpers below). Either failing means the report is not saved.
@@ -242,7 +248,7 @@ class ReportGenerator:
             target_path = key_to_path_map.get(subchapter_key)
             if not target_path: continue
 
-            self._apply_findings_and_answers(report, target_path, result)
+            self._apply_findings_and_answers(report, target_path, result, source=("Chapter-3", subchapter_key))
 
             if "votum" in result:
                 content_list = self._ensure_list_path_exists(report, f"{target_path}.content")
@@ -253,16 +259,15 @@ class ReportGenerator:
             if "table" in result and isinstance(result.get("table"), dict):
                 self._set_value_by_path(report, f"{target_path}.table.rows", result['table'].get('rows', []))
 
-    def _apply_findings_and_answers(self, report: dict, target_path: str, result: Dict[str, Any]) -> None:
+    def _apply_findings_and_answers(self, report: dict, target_path: str, result: Dict[str, Any],
+                                    source: Optional[Tuple[str, str]] = None) -> None:
         """Writes a stage's Feststellungen and Ja/Nein answers into a section's `content` list.
 
         Chapters 3 and 5 answer question blocks the same way (a list of answers in the order
         of the Muster's questions, plus `finding` or `findings`), so one writer serves both.
+        `source` is the (stage, key path) the controller recorded the section's findings under.
         """
-        texts = []
-        if isinstance(result.get('finding'), dict):
-            texts.append(self._finding_text(result['finding']))
-        texts.extend(self._finding_text(f) for f in result.get('findings') or [] if isinstance(f, dict))
+        texts = self._feststellung_texts(result, source)
         if texts:
             # No padding: a section without a Feststellung slot (3.4.7 in the Muster) must not
             # grow an empty prose item; its finding still reaches chapter 7.2.
@@ -284,6 +289,48 @@ class ReportGenerator:
     def _finding_text(finding: Dict[str, Any]) -> str:
         return f"[{finding.get('category')}] {finding.get('description')}"
 
+    def _feststellung_texts(self, result: Dict[str, Any], source: Optional[Tuple[str, str]]) -> List[str]:
+        """The texts of a section's Feststellung items.
+
+        A finding that reached chapter 7.2 is named there in full; its Feststellung carries
+        only the number and a short title ("[AG-3] Netzplan unvollständig"). The numbers are
+        taken from the central findings file in the order the controller collected them
+        (`finding` first, then `findings`, OK ones skipped). A finding the file does not hold
+        under the same description (an older file, a hand-edited stage result) keeps the
+        full "[AG] text", which the final stage still matches by its text.
+        """
+        section = []
+        if isinstance(result.get('finding'), dict):
+            section.append((result['finding'], result['finding'].get('category') != 'OK'))
+        section.extend(
+            (f, bool(f.get('category')) and f.get('category') != 'OK')
+            for f in result.get('findings') or [] if isinstance(f, dict)
+        )
+        stored = list(self._finding_index.get(source, [])) if source else []
+        texts = []
+        for finding, numbered in section:
+            if numbered and stored and stored[0].get('id') and stored[0].get('description') == finding.get('description'):
+                texts.append(feststellung_reference(stored.pop(0)['id'], finding))
+            else:
+                texts.append(self._finding_text(finding))
+        return texts
+
+    def _load_all_findings(self) -> Optional[List[Dict[str, Any]]]:
+        """The central findings file, or None when there is none."""
+        try:
+            return self.gcs_client.read_json(ALL_FINDINGS_PATH)
+        except NotFound:
+            logging.warning("Central findings file not found. Chapter 7.2 will be empty.")
+            return None
+
+    @staticmethod
+    def _index_findings(all_findings: Optional[List[Dict[str, Any]]]) -> Dict[Tuple[str, str], List[Dict[str, Any]]]:
+        index: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        for finding in all_findings or []:
+            if isinstance(finding, dict) and finding.get('stage') and 'source_key' in finding:
+                index.setdefault((finding['stage'], finding['source_key']), []).append(finding)
+        return index
+
     @staticmethod
     def _write_finding_items(content_list: List[Dict[str, Any]], texts: List[str]) -> None:
         """Fills the section's Feststellung slot. Several findings get one item each, in place
@@ -302,16 +349,13 @@ class ReportGenerator:
             items.append(item)
         content_list[slot:slot + 1] = items
 
-    def _populate_chapter_7_findings(self, report: dict) -> None:
+    def _populate_chapter_7_findings(self, report: dict, all_findings: Optional[List[Dict[str, Any]]]) -> None:
         """
         Populates the findings tables in Chapter 7.2 from the central findings file,
         ensuring the findings are sorted numerically by their ID.
         """
         logging.info("Populating Chapter 7.2 with collected findings...")
-        try:
-            all_findings = self.gcs_client.read_json(ALL_FINDINGS_PATH)
-        except NotFound:
-            logging.warning("Central findings file not found. Chapter 7.2 will be empty.")
+        if all_findings is None:
             return
 
         # Use clean local lists for collection
@@ -412,6 +456,7 @@ class ReportGenerator:
                 self._apply_findings_and_answers(
                     report, "bsiAuditReport.vorOrtAudit.risikoanalyseA5.zusammenfassungDerRisikoanalyse",
                     data["zusammenfassungDerRisikoanalyse"],
+                    source=("Chapter-5", "risikoanalyseA5.zusammenfassungDerRisikoanalyse"),
                 )
 
     def _populate_chapter_7(self, report: dict, stage_data: dict) -> None:

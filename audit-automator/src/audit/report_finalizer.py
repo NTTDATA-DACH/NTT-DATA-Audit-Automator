@@ -61,8 +61,8 @@ CLOSED_STATUS_PREFIXES = ("korrekt", "geschlossen", "behoben", "erledigt", "umge
 NOT_REFOUND_STATUS = "Geschlossen (Dokumentenprüfung: nicht erneut festgestellt)"
 
 _ID_RE = re.compile(r"^\s*(AG|AS|E)-0*(\d+)\s*$")
-# "[AG] text", "[AG-12] text" and the untouched "[OK] text" of a Feststellung item.
-_FINDING_TEXT_RE = re.compile(r"^\[(AG|AS|E|OK)(?:-\d+)?\]\s*(.*)$", re.DOTALL)
+# "[AG] text", "[AG-12] short title" and the untouched "[OK] text" of a Feststellung item.
+_FINDING_TEXT_RE = re.compile(r"^\[(AG|AS|E|OK)(?:-(\d+))?\]\s*(.*)$", re.DOTALL)
 # Old reports repeat the number inside the text ("AG-8.: ..."); it is no part of the content.
 _LEADING_ID_RE = re.compile(r"^(ag|as|e)-\d+\s*\.?\s*:?\s*")
 _NON_WORD_RE = re.compile(r"[^0-9a-zäöüß]+")
@@ -478,12 +478,23 @@ class ReportFinalizer:
             by_text.setdefault(normalize_text(f.description), []).append(f)
         references, unmatched = [], []
 
-        def match(category: str, text: str) -> Tuple[Optional[Finding], str]:
+        def match(category: str, number: Optional[int], text: str) -> Tuple[Optional[Finding], str]:
             norm = normalize_text(text)
-            exact = by_text.get(norm, [])
+            exact = by_text.get(norm, []) if norm else []
             same_category = [f for f in exact if f.category == category]
             if same_category:
                 return same_category[0], "exakt"
+            # The generator names a finding by its number and a short title; the full text
+            # is in chapter 7.2 only, so the number decides when it identifies one row.
+            if number is not None:
+                by_number = [f for f in findings if (f.category, f.number) == (category, number)]
+                current = [f for f in by_number if not f.previous]
+                if len(current) == 1:
+                    return current[0], "nummer"
+                if len(by_number) == 1:
+                    return by_number[0], "nummer"
+            if not norm:
+                return None, ""
             if exact:
                 return exact[0], "exakt (andere Kategorie)"
             # The auditor appended a remark to one copy: the shorter text opens the longer one.
@@ -504,9 +515,10 @@ class ReportFinalizer:
             if isinstance(node, dict):
                 if node.get("type") == "finding" and isinstance(node.get("findingText"), str):
                     m = _FINDING_TEXT_RE.match(node["findingText"])
-                    if m and m.group(1) != "OK" and m.group(2).strip():
-                        category, text = m.group(1), m.group(2).strip()
-                        finding, how = match(category, text)
+                    if m and m.group(1) != "OK" and (m.group(2) or m.group(3).strip()):
+                        category, text = m.group(1), m.group(3).strip()
+                        number = int(m.group(2)) if m.group(2) else None
+                        finding, how = match(category, number, text)
                         if finding is None:
                             unmatched.append(path)
                             logging.warning(f"No chapter 7.2 row matches the Feststellung at {path}; its number stays open.")
