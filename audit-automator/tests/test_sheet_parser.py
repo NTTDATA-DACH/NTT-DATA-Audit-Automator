@@ -336,3 +336,30 @@ def test_reconcile_refuses_a_rewrite_that_would_collide_in_the_sheet():
     system_map = {"zielobjekte": [{"kuerzel": "S002", "name": "Fileserver"}]}  # the map's S002 is a different object
     assert reconcile_zielobjekte(anforderungen, system_map) == 0
     assert [a["zielobjekt_kuerzel"] for a in anforderungen] == ["S001", "S002"]
+
+
+def test_requirement_fields_win_and_massnahme_fields_never_leak_onto_blank_control_fields():
+    """Attached Maßnahmen carry their own status/explanation/dates; none may overwrite or backfill
+    missing optional fields of the control itself, nor turn into a bogus Zielobjekt."""
+    rows = [
+        ["Datum:", "07.10.2026"],
+        ["S-007", None, None, "Sprungserver"],
+        [None, "SYS.1.2.3", "Windows Server"],
+        [None, "SYS.1.2.3.A1", None, "Planung von Windows Server"],
+        [None, "Umsetzungsstatus:", "Ja"],
+        # Control has NO Umsetzungserläuterung and NO Letzte Prüfung of its own!
+        [None, "Maßnahme Härtungsrichtlinie für Windows Server"],  # single-cell Maßnahme header
+        [None, "Umsetzungsstatus:", "teilweise"],
+        [None, "Umsetzungserläuterung:", "Richtlinie im Entwurf."],
+        [None, "Letzte Prüfung:", "15.03.2024"],
+        [None, "SYS.1.2.3.A2", None, "Planung der Windows-Server-Nutzung"],
+        [None, "Umsetzungsstatus:", "nicht umgesetzt"],
+    ]
+    parsed = parse_rows(rows)
+    a1, a2 = parsed["anforderungen"]
+    assert (a1["umsetzungsstatus"], a1["umsetzungserlaeuterung"], a1["datumLetztePruefung"]) == (
+        "Ja", "", "2026-10-07"
+    )
+    assert (a2["id"], a2["zielobjekt_kuerzel"], a2["umsetzungsstatus"]) == ("SYS.1.2.3.A2", "S-007", "Nein")
+    assert [z["kuerzel"] for z in parsed["zielobjekte"]] == ["S-007"]
+

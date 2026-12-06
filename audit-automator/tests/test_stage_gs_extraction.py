@@ -5,6 +5,7 @@ ground-truth mapper are replaced by recorders. Importing the stage needs google-
 PyMuPDF (package-level imports); skip cleanly if either is absent.
 """
 import asyncio
+import copy
 import io
 import json
 import types
@@ -17,7 +18,7 @@ openpyxl = pytest.importorskip("openpyxl")
 
 from src.audit.stages.gs_extraction.sheet_parser import SHEET_PARSER_VERSION
 from src.audit.stages.stage_gs_check_extraction import GrundschutzCheckExtractionRunner
-from src.constants import EXTRACTED_CHECK_DATA_PATH
+from src.constants import EXTRACTED_CHECK_DATA_PATH, GROUND_TRUTH_MAP_PATH, INFORMATIONSVERBUND_KUERZEL
 
 SYSTEM_MAP = {"zielobjekte": [{"kuerzel": "S001", "name": "Fileserver"}], "baustein_to_zielobjekt_mapping": {"SYS.1.1": ["S001"]}}
 
@@ -49,6 +50,9 @@ class FakeGcs:
     async def upload_from_string_async(self, content, destination_blob_name, content_type="application/json"):
         self.uploads[destination_blob_name] = content
 
+    async def write_json_async(self, data, destination_blob_name):
+        self.uploads[destination_blob_name] = json.dumps(data)
+
 
 class FakeRag:
     def __init__(self, names):
@@ -69,7 +73,7 @@ def _runner(gcs, rag):
 
     async def ground_truth(force_overwrite):
         calls.append("ground_truth")
-        return SYSTEM_MAP
+        return copy.deepcopy(SYSTEM_MAP)
 
     async def pdf_step(*args, **kwargs):
         calls.append("pdf_step")
@@ -173,3 +177,29 @@ def test_controller_skip_check_knows_about_the_parser_version():
     assert GrundschutzCheckExtractionRunner.is_extraction_current(gcs) is True
     gcs.uploads[EXTRACTED_CHECK_DATA_PATH] = json.dumps({"quelle": {"verfahren": "document-ai"}})  # the PDF path has no version
     assert GrundschutzCheckExtractionRunner.is_extraction_current(gcs) is True
+
+
+def test_the_sheet_mapping_completes_the_system_map_including_on_reuse():
+    rows = [["Informationsverbund:", "Musterverbund"], ["Datum:", "07.10.2026"],
+            [None, "ISMS.1", "Sicherheitsmanagement"], [None, "ISMS.1.A1", "Übernahme der Gesamtverantwortung"],
+            [None, "Umsetzungsstatus:", "Ja"],
+            ["Fileserver"], [None, "SYS.1.1.A1", "Geeignete Aufstellung"], [None, "Umsetzungsstatus:", "Ja"],
+            ["S002 Mailserver"], [None, "SYS.1.1.A1", "Geeignete Aufstellung"], [None, "Umsetzungsstatus:", "Nein"]]
+    gcs = FakeGcs({"source_documents/A.4.xlsx": _xlsx_bytes(rows)})
+    runner, _ = _runner(gcs, FakeRag(["source_documents/A.4.xlsx"]))
+    asyncio.run(runner.run(force_overwrite=True))
+    saved = json.loads(gcs.uploads[GROUND_TRUTH_MAP_PATH])
+    assert saved["baustein_to_zielobjekt_mapping"] == {
+        "SYS.1.1": ["S001", "S002"],
+        "ISMS.1": [INFORMATIONSVERBUND_KUERZEL],
+    }
+
+    gcs_reused = FakeGcs({"source_documents/A.4.xlsx": _xlsx_bytes(SHEET_ROWS)})
+    gcs_reused.uploads[EXTRACTED_CHECK_DATA_PATH] = json.dumps({
+        "anforderungen": [{"id": "ORP.1.A1", "zielobjekt_kuerzel": INFORMATIONSVERBUND_KUERZEL}],
+        "quelle": {"verfahren": "spreadsheet-parser", "parser_version": SHEET_PARSER_VERSION},
+    })
+    runner_reused, _ = _runner(gcs_reused, FakeRag(["source_documents/A.4.xlsx"]))
+    asyncio.run(runner_reused.run(force_overwrite=False))
+    assert json.loads(gcs_reused.uploads[GROUND_TRUTH_MAP_PATH])["baustein_to_zielobjekt_mapping"]["ORP.1"] == [INFORMATIONSVERBUND_KUERZEL]
+

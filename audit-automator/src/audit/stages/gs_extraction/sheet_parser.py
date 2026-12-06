@@ -29,6 +29,10 @@ differently shows up as "0 requirements" in the log and fails the stage, never a
 * The rows below a requirement are label/value pairs: "Umsetzungsstatus:",
   "Umsetzungserläuterung:" and, if the tool exports one, a check date ("Letzte Prüfung").
   "Umsetzung bis" is a target date, not a check date, and is ignored.
+* A GRC tool (verinice) may list one or more Maßnahmen attached to a requirement below it,
+  with their own status, explanation and check-date rows. Once a Maßnahme header or a
+  repeated requirement label appears, the requirement's own field block is closed so attached
+  Maßnahme fields never overwrite or leak into the Anforderung.
 * A value sits in the first non-empty cell after its label. A requirement without a check
   date gets the document date from the info block.
 """
@@ -43,7 +47,9 @@ from .zielobjekt_index import canonical_kuerzel, normalize_key, zielobjekte_from
 
 # Bump when the parse of the same sheet changes meaning (Zielobjekt identity, fields). The
 # extraction stage re-parses a stored result written by an older version instead of reusing it.
-SHEET_PARSER_VERSION = 2
+# 3: merge parsed Baustein-to-Zielobjekt mapping into the system structure map and close a
+# requirement's field block at attached Maßnahme boundaries.
+SHEET_PARSER_VERSION = 3
 
 # "ISMS.1.A1  Titel" / "ISMS.1.A1" alone (title in the next cell). Checked before the Baustein
 # pattern, which would otherwise match the "ISMS.1" prefix of a requirement ID.
@@ -93,6 +99,8 @@ def _label_kind(text: str) -> Optional[str]:
         return "information"
     if label in ("abkuerzung", "kuerzel"):
         return "abkuerzung"
+    if label in ("massnahme", "massnahmen") or label.startswith(("massnahme ", "massnahmen ", "massnahmenbeschreibung")):
+        return "massnahme"
     if text.rstrip().endswith(":"):
         return "other_label"
     return None
@@ -199,6 +207,8 @@ def parse_rows(rows: Iterable[Sequence[Any]]) -> Dict[str, Any]:
     anforderungen: List[Dict[str, Any]] = []
     current_zo: Optional[Tuple[str, str]] = None
     current: Optional[Dict[str, Any]] = None
+    seen_labels: set = set()
+    in_massnahme = False
 
     for row_no, row in enumerate(rows, start=1):
         cells = [_cell_text(c) for c in row]
@@ -222,13 +232,22 @@ def parse_rows(rows: Iterable[Sequence[Any]]) -> Dict[str, Any]:
                 "zielobjekt_name": name,
             }
             anforderungen.append(current)
+            seen_labels = set()
+            in_massnahme = False
             continue
 
         if _BAUSTEIN_RE.match(first):
             current = None  # a Baustein row only ends the previous requirement
+            seen_labels = set()
+            in_massnahme = False
             continue
 
         kind = _label_kind(first)
+        if kind == "massnahme":
+            if current is not None:
+                in_massnahme = True
+            continue
+
         if kind is None:
             first_col = next(i for i, t in enumerate(cells) if t)
             if len(nonempty) == 1:
@@ -236,15 +255,26 @@ def parse_rows(rows: Iterable[Sequence[Any]]) -> Dict[str, Any]:
             elif first_col == 0:
                 kuerzel, name = first, nonempty[-1]
             else:
-                continue  # a value without a label (continuation line): nothing to assign it to
+                if current is not None and seen_labels:
+                    in_massnahme = True
+                continue  # an indented sub-header or value without a label
             if header.get("information") and _norm(name) == _norm(header["information"]):
                 kuerzel = INFORMATIONSVERBUND_KUERZEL
             current_zo = (kuerzel, name)
             zielobjekte.setdefault(current_zo, _zielobjekt_entry(kuerzel, name))
             current = None
+            seen_labels = set()
+            in_massnahme = False
             continue
 
         if current is not None:
+            if in_massnahme:
+                continue
+            if kind in ("status", "erlaeuterung", "pruefdatum"):
+                if kind in seen_labels:
+                    in_massnahme = True
+                    continue
+                seen_labels.add(kind)
             if kind == "status":
                 current["umsetzungsstatus"] = normalize_status(value)
             elif kind == "erlaeuterung":

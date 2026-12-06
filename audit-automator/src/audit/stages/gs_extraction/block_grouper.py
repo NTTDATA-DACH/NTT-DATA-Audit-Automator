@@ -1,10 +1,14 @@
 # bsi-audit-automator/src/audit/stages/gs_extraction/block_grouper.py
 import logging
-from typing import Dict, Any, List
+import re
+from typing import Dict, Any, List, Optional, Tuple
 from collections import defaultdict
 
 from src.clients.gcs_client import GcsClient
 from src.constants import FINAL_MERGED_LAYOUT_PATH, GROUPED_BLOCKS_PATH
+
+from .sheet_parser import split_kuerzel
+from .zielobjekt_index import normalize_key
 
 
 class BlockGrouper:
@@ -101,46 +105,124 @@ class BlockGrouper:
         Baustein), so every exact match becomes a marker; consecutive duplicates are
         collapsed since they would only produce empty ranges.
         """
-        text_to_kuerzel = {}
+        exact_lookup: Dict[str, str] = {}
+        kuerzel_by_norm: Dict[str, str] = {}
+        names_by_norm: Dict[str, List[str]] = defaultdict(list)
+        raw_kuerzels: List[str] = []
+
         for item in system_map.get("zielobjekte", []):
             kuerzel = (item.get("kuerzel") or "").strip()
             name = (item.get("name") or "").strip()
             identifier = kuerzel or name
             if not identifier:
                 continue
-            # Kürzel wins on collision: it is the value the rest of the pipeline uses.
+            # Kürzel wins on exact collision: it is the value the rest of the pipeline uses.
             if kuerzel:
-                text_to_kuerzel[kuerzel] = identifier
-            if name and name not in text_to_kuerzel:
-                text_to_kuerzel[name] = identifier
+                exact_lookup[kuerzel] = identifier
+                k_norm = normalize_key(kuerzel)
+                if k_norm:
+                    kuerzel_by_norm.setdefault(k_norm, identifier)
+                if kuerzel not in raw_kuerzels:
+                    raw_kuerzels.append(kuerzel)
+            if name:
+                exact_lookup.setdefault(name, identifier)
+                n_norm = normalize_key(name)
+                if n_norm and identifier not in names_by_norm[n_norm]:
+                    names_by_norm[n_norm].append(identifier)
 
         verbund_name = (system_map.get("informationsverbund_name") or "").strip()
-        if verbund_name and verbund_name not in text_to_kuerzel:
-            text_to_kuerzel[verbund_name] = verbund_name
+        if verbund_name:
+            exact_lookup.setdefault(verbund_name, verbund_name)
+            v_norm = normalize_key(verbund_name)
+            if v_norm and verbund_name not in names_by_norm[v_norm]:
+                names_by_norm[v_norm].append(verbund_name)
 
         markers = []
         found_identifiers = set()
 
-        # Search for exact matches of Zielobjekt Kürzel/names in block text
+        # Search for blocks whose whole text is a Zielobjekt Kürzel, name, or both combined
         for block in all_flattened_blocks:
             direct_text = ""
             if 'textBlock' in block and 'text' in block['textBlock']:
                 direct_text = block['textBlock']['text'].strip()
 
-            kuerzel = text_to_kuerzel.get(direct_text) if direct_text else None
+            kuerzel = (
+                self._resolve_marker_text(direct_text, exact_lookup, kuerzel_by_norm, names_by_norm, raw_kuerzels)
+                if direct_text else None
+            )
             if not kuerzel:
                 continue
             if markers and markers[-1]['kuerzel'] == kuerzel:
                 continue  # repeated heading with nothing in between
             markers.append({'kuerzel': kuerzel, 'block_id': int(block.get('blockId', 0))})
-            found_identifiers.add(kuerzel)
+            if kuerzel != "_UNGROUPED_":
+                found_identifiers.add(kuerzel)
 
-        unfound = sorted(set(text_to_kuerzel.values()) - found_identifiers)
+        all_known = set(exact_lookup.values()) | {cid for ids in names_by_norm.values() for cid in ids}
+        unfound = sorted(all_known - found_identifiers)
         logging.info(
             f"Found {len(markers)} Zielobjekt markers for {len(found_identifiers)} Zielobjekte. "
             f"Unfound ({len(unfound)}): {unfound}"
         )
         return markers
+
+    @staticmethod
+    def _split_heading_with_known_kuerzel(text: str, raw_kuerzels: List[str]) -> Tuple[str, str]:
+        """Split combined headings, including digitless Kürzel known from the system map."""
+        kuerzel_part, name_part = split_kuerzel(text)
+        if kuerzel_part != name_part:
+            return kuerzel_part, name_part
+        for known in sorted(raw_kuerzels, key=len, reverse=True):
+            escaped = re.escape(known)
+            lead = re.match(rf"^(?P<k>{escaped})\s*[\-–:]?\s+(?P<name>.+)$", text, flags=re.IGNORECASE)
+            if lead:
+                return lead["k"], lead["name"].strip()
+            tail = re.match(rf"^(?P<name>.+?)\s*[\(\[](?P<k>{escaped})[\)\]]$", text, flags=re.IGNORECASE)
+            if tail:
+                return tail["k"], tail["name"].strip()
+        return text, text
+
+    @classmethod
+    def _resolve_marker_text(
+        cls,
+        text: str,
+        exact_lookup: Dict[str, str],
+        kuerzel_by_norm: Dict[str, str],
+        names_by_norm: Dict[str, List[str]],
+        raw_kuerzels: List[str],
+    ) -> Optional[str]:
+        """Identifier for a block whose whole text is a Zielobjekt heading, else None.
+
+        Exact Kürzel or unambiguous name matches first. Otherwise a combined heading
+        ('S001 Fileserver', 'Fileserver (S001)', 'AD Active Directory') is split: its name
+        part must match a known Zielobjekt name (after normalising case/whitespace), and a
+        known Kürzel disambiguates shared names ('S001 Fileserver' vs 'S002 Fileserver')
+        while rejecting contradictions ('APP-02 Main Web Server') and prose.
+        """
+        if text in exact_lookup:
+            norm = normalize_key(text)
+            if norm in kuerzel_by_norm or len(names_by_norm.get(norm, ())) <= 1:
+                return exact_lookup[text]
+            # Bare name shared by several Zielobjekte: mark an ambiguous boundary so its blocks
+            # are routed to _UNGROUPED_ instead of silently folding into one of the candidates.
+            return "_UNGROUPED_"
+
+        kuerzel_part, name_part = cls._split_heading_with_known_kuerzel(text, raw_kuerzels)
+        if kuerzel_part == name_part:
+            return None
+        name_norm = " ".join(normalize_key(name_part).split())
+        candidates = [
+            cid
+            for key_norm, cids in names_by_norm.items()
+            if " ".join(key_norm.split()) == name_norm
+            for cid in cids
+        ]
+        if not candidates:
+            return None
+        kuerzel_identifier = kuerzel_by_norm.get(normalize_key(kuerzel_part))
+        if kuerzel_identifier:
+            return kuerzel_identifier if kuerzel_identifier in candidates else None
+        return candidates[0] if len(candidates) == 1 else None
 
     def _group_blocks_by_markers(self, markers: List[Dict[str, Any]], block_id_to_block_map: Dict[int, Dict[str, Any]], grouped_blocks: defaultdict):
         """Group blocks based on marker positions."""
