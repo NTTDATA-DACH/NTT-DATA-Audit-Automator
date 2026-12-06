@@ -141,3 +141,30 @@ def test_plan_kuerzel_in_the_system_maps_spelling_finds_the_canonical_zielobjekt
         assert a1["dokuAntragsteller"] == Chapter5Runner.NO_CHECK_ENTRY
     finally:
         del runner._zielobjekt_index
+
+
+def test_pdf_informationsverbund_kuerzel_resolves_in_stage_5_checklist(runner):
+    """Issue #8: Chapter 4 plans ISMS.1 on 'Informationsverbund'; PDF extraction keeps 'IV-01'."""
+    runner._ground_truth_map = {
+        "zielobjekte": [{"kuerzel": "IV-01", "name": "Musterverbund"}],
+        "informationsverbund_name": "Musterverbund",
+    }
+    try:
+        extracted = {
+            ("ISMS.1.A1", "IV-01"): {
+                "id": "ISMS.1.A1",
+                "zielobjekt_kuerzel": "IV-01",
+                "zielobjekt_name": "Musterverbund",
+                "umsetzungsstatus": "Ja",
+                "umsetzungserlaeuterung": "Leitlinie ist in Kraft.",
+            }
+        }
+        result = runner._generate_control_checklist(
+            _chapter_4("ISMS.1 Sicherheitsmanagement", kuerzel="Informationsverbund"), extracted
+        )
+        a1 = next(a for a in _pruefungen(result)[0]["anforderungen"] if a["nummer"] == "ISMS.1.A1")
+        assert a1["bewertung"] == "Umgesetzt"
+        assert a1["dokuAntragsteller"] == "Umsetzungsstatus: Ja\n\nLeitlinie ist in Kraft."
+    finally:
+        del runner._ground_truth_map
+

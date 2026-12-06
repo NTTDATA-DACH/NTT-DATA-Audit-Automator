@@ -147,12 +147,15 @@ def test_chapter_5_writes_the_risikoanalyse_answers_and_findings():
             "answers": [True, None, False, True],
             "findings": [{"category": "AG", "description": "RA.1.A2 ist nur teilweise umgesetzt."}],
         },
+        "ergebnisDerRisikoanalyse": {"votum": "Bei der Prüfung wurden Abweichungen festgestellt."},
     }})
     section = report["bsiAuditReport"]["vorOrtAudit"]["risikoanalyseA5"]
     content = section["zusammenfassungDerRisikoanalyse"]["content"]
     assert [item["answer"] for item in content if item["type"] == "question"] == [True, None, False, True]
     assert [item["findingText"] for item in content if item["type"] == "finding"] == ["[AG] RA.1.A2 ist nur teilweise umgesetzt."]
     assert section["einzelergebnisseDerRisikoanalyse"]["massnahmenPruefungen"][0]["bewertung"] == "Umgesetzt"
+    votum = section["ergebnisDerRisikoanalyse"]["content"][0]
+    assert votum["label"] == "Votum Risikoanalyse:" and votum["text"] == "Bei der Prüfung wurden Abweichungen festgestellt."
     assert schema_validate(report) is True
 
 
@@ -185,3 +188,97 @@ def test_empty_auflagen_extraction_answers_no():
     _generator("Zertifizierungsaudit")._populate_from_scan_report(report, scan)
     section = report["bsiAuditReport"]["vorOrtAudit"]["einhaltungAuflagen"]
     assert [i["answer"] for i in section["content"] if i.get("type") == "question"] == [False]
+
+
+@pytest.mark.parametrize("audit_type", ["Zertifizierungsaudit", "1. Überwachungsaudit", "2. Überwachungsaudit"])
+@pytest.mark.parametrize("has_target", [True, False])
+def test_assembly_binds_summary_and_section_references_and_validates(audit_type, has_target):
+    import asyncio
+    from src.constants import STAGE_RESULTS_PATH
+
+    class Gcs:
+        def __init__(self):
+            self.written = []
+
+        async def read_json_async(self, path):
+            if path == STAGE_RESULTS_PATH.format(stage_name="Chapter-3"):
+                return {
+                    "detailsZumItGrundschutzCheck": {
+                        "answers": [True, True, False, True, None],
+                        "finding": {
+                            "category": "AG",
+                            "description": "Die Prüfung enthält veraltete Datumsangaben.",
+                            "assessment": "Die Umsetzungsstände sind nachvollziehbar dokumentiert.",
+                        },
+                    },
+                    "ergebnisItGrundschutzCheck": {
+                        "votum": "Der Grundschutz-Check ist weitgehend nachvollziehbar, weist jedoch Mängel auf.",
+                    },
+                    "ergebnisDerDokumentenpruefung": {
+                        "answers": [True],
+                        "votum": "Die Dokumentenprüfung erlaubt die Fortführung des Audits.",
+                    },
+                }
+            if path == STAGE_RESULTS_PATH.format(stage_name="Chapter-5"):
+                return {
+                    "risikoanalyseA5": {
+                        "zusammenfassungDerRisikoanalyse": {
+                            "answers": [True, None, False, True],
+                            "findings": [{"category": "E", "description": "Begründung ergänzen."}],
+                        },
+                        "ergebnisDerRisikoanalyse": {
+                            "votum": "Bei der Prüfung der zusätzlichen Maßnahmen wurden keine Abweichungen, jedoch Empfehlungen festgestellt.",
+                        },
+                    }
+                }
+            return {}
+
+        def read_json(self, path):
+            if not has_target:
+                return []
+            return [
+                {
+                    "id": "AG-01",
+                    "category": "AG",
+                    "description": "Die Prüfung enthält veraltete Datumsangaben.",
+                    "source_chapter": "3.6.1",
+                    "stage": "Chapter-3",
+                    "source_key": "detailsZumItGrundschutzCheck",
+                },
+                {
+                    "id": "E-01",
+                    "category": "E",
+                    "description": "Begründung ergänzen.",
+                    "source_chapter": "5.6.1",
+                    "stage": "Chapter-5",
+                    "source_key": "risikoanalyseA5.zusammenfassungDerRisikoanalyse",
+                },
+            ]
+
+        async def write_json_async(self, data, path):
+            self.written.append(data)
+
+    gcs = Gcs()
+    generator = _generator(audit_type)
+    generator.gcs_client = gcs
+    if has_target:
+        asyncio.run(generator.assemble_report())
+        assert len(gcs.written) == 1
+        saved = gcs.written[0]
+        item = next(i for i in _details_361(saved) if i["type"] == "finding")
+        assert "Umsetzungsstände sind nachvollziehbar" in item["findingText"]
+        assert "veraltete Datumsangaben" not in item["findingText"]
+        assert item["findingReferences"] == ["AG-01"]
+
+        # Summary Vota receive scoped Chapter 7 IDs deterministically!
+        sum_363 = saved["bsiAuditReport"]["dokumentenpruefung"]["itGrundschutzCheckA4"]["ergebnisItGrundschutzCheck"]["content"][0]
+        assert sum_363["findingReferences"] == ["AG-01"] and "AG-01" in sum_363["text"]
+        sum_39 = saved["bsiAuditReport"]["dokumentenpruefung"]["ergebnisDerDokumentenpruefung"]["content"][1]
+        assert sum_39["findingReferences"] == ["AG-01"] and "AG-01" in sum_39["text"]
+        sum_563 = saved["bsiAuditReport"]["vorOrtAudit"]["risikoanalyseA5"]["ergebnisDerRisikoanalyse"]["content"][0]
+        assert sum_563["findingReferences"] == ["E-01"] and "Empfehlungen: siehe Kapitel 7.2 (E-01)." in sum_563["text"]
+    else:
+        with pytest.raises(ValueError, match="reference validation failed"):
+            asyncio.run(generator.assemble_report())
+        assert not gcs.written
+

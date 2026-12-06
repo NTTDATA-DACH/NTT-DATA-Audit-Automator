@@ -643,7 +643,8 @@
                 "bewertung": "",
                 "dokuAntragsteller": "",
                 "pruefmethode": { "D": false, "I": false, "C": false, "S": false, "A": false, "B": false },
-                "auditfeststellung": ""
+                "auditfeststellung": "",
+                "abweichungen": ""
               }
             ]
         },

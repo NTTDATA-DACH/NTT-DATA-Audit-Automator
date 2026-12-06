@@ -260,8 +260,31 @@ def test_a_findings_list_yields_one_row_per_finding():
 
     stored = _stored_findings(gcs)
     assert [(f["id"], f["description"], f["source_chapter"]) for f in stored] == [
-        ("AG-1", "Zielobjekte fehlen", "3"), ("E-1", "Kürzel nicht eindeutig", "3"),
+        ("AG-1", "Zielobjekte fehlen", "3.6.1"), ("E-1", "Kürzel nicht eindeutig", "3.6.1"),
     ]
+
+
+def test_subchapter_provenance_and_parallel_scan_report_id_collision_guard():
+    gcs = _FakeGcsClient()
+    controller = _controller(gcs)
+    _install_stage(controller, "Chapter-3", {"bereinigterNetzplan": {
+        "answers": [False, True],
+        "finding": {"category": "AG", "description": "Der Netzplan ist veraltet."},
+    }})
+    _install_stage(controller, "Scan-Report", {"all_findings": [
+        {"nummer": "AG-01", "category": "AG", "beschreibung": "Alt.", "quelle": "3", "status": "Offen", "behebungsfrist": "30 Tage"},
+    ]})
+
+    # Chapter-3 finishes first and takes AG-1; Scan-Report arrives later with previous AG-01.
+    asyncio.run(controller.run_single_stage("Chapter-3", force_overwrite=True))
+    asyncio.run(controller.run_single_stage("Scan-Report", force_overwrite=True))
+
+    stored = _stored_findings(gcs)
+    assert {f["id"] for f in stored} == {"AG-01", "AG-2"}
+    current = next(f for f in stored if f["id"] == "AG-2")
+    assert current["source_chapter"] == "3.3.2"
+    assert current["stage"] == "Chapter-3"
+    assert current["source_key"] == "bereinigterNetzplan"
 
 
 def test_a_reused_stage_result_older_than_its_input_is_flagged(caplog):

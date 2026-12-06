@@ -19,11 +19,17 @@ from src.audit.stages.gs_extraction.anforderung_fields import (
     STATUS_TEILWEISE,
     normalize_status,
 )
-from src.audit.stages.gs_extraction.zielobjekt_index import ZielobjektIndex, normalize_key
+from src.audit.stages.gs_extraction.zielobjekt_index import (
+    ZielobjektIndex,
+    normalize_key,
+    verbund_kuerzel_candidates,
+)
 from src.audit.stages.targeted_questions import finding_payload, list_requirement_ids, record_targeted_answer
 from src.constants import (
     EXTRACTED_CHECK_DATA_PATH,
     EXTRACTION_THINKING_LEVEL,
+    GROUND_TRUTH_MAP_PATH,
+    INFORMATIONSVERBUND_KUERZEL,
     PROMPT_CONFIG_PATH,
     RISIKOANALYSE_MASSNAHMEN_BASE,
     STAGE_RESULTS_PATH,
@@ -123,20 +129,44 @@ class Chapter5Runner:
 
     NO_CHECK_ENTRY = "Keine spezifische Angabe für dieses Zielobjekt im Grundschutz-Check gefunden."
 
+    def _get_ground_truth_map(self) -> Optional[Dict[str, Any]]:
+        """Loads the ground-truth system structure map lazily when available."""
+        if hasattr(self, "_ground_truth_map"):
+            return self._ground_truth_map
+        gcs_client = getattr(self, "gcs_client", None)
+        if gcs_client is None:
+            self._ground_truth_map = None
+            return None
+        try:
+            self._ground_truth_map = gcs_client.read_json(GROUND_TRUTH_MAP_PATH)
+        except NotFound:
+            self._ground_truth_map = None
+        except Exception as e:
+            logging.warning(f"Could not read ground truth map for Chapter 5 Zielobjekt resolution: {e}")
+            self._ground_truth_map = None
+        return self._ground_truth_map
+
     def _resolve_plan_kuerzel(self, kuerzel: Optional[str], extracted_data_map: Dict[Tuple[str, str], Dict[str, Any]]) -> Optional[str]:
         """The Kürzel under which the extracted check knows the plan's Zielobjekt.
 
         A Kürzel the check uses as is stays. Otherwise the plan's spelling (a map Kürzel, a
-        name, an alias) is resolved through the Zielobjekt index; one candidate is taken, several
-        are left alone with a warning, since guessing would show another object's answers.
+        name, an alias, or the fixed 'Informationsverbund' token on the PDF path) is resolved
+        through the Zielobjekt index; one candidate is taken, several are left alone with a
+        warning, since guessing would show another object's answers.
         """
-        index = getattr(self, "_zielobjekt_index", None)
-        if not kuerzel or index is None:
+        if not kuerzel:
             return kuerzel
         known = {k for _, k in extracted_data_map}
         if kuerzel in known:
             return kuerzel
+        index = getattr(self, "_zielobjekt_index", None)
+        if index is None and kuerzel == INFORMATIONSVERBUND_KUERZEL and extracted_data_map:
+            index = ZielobjektIndex.from_anforderungen(extracted_data_map.values())
+        if index is None:
+            return kuerzel
         candidates = index.resolve(kuerzel) & known
+        if not candidates and kuerzel == INFORMATIONSVERBUND_KUERZEL:
+            candidates = verbund_kuerzel_candidates(index, self._get_ground_truth_map()) & known
         if len(candidates) == 1:
             resolved = next(iter(candidates))
             logging.info(f"Audit plan Zielobjekt '{kuerzel}' is '{resolved}' in the Grundschutz-Check.")
@@ -146,7 +176,12 @@ class Chapter5Runner:
         return kuerzel
 
     @staticmethod
-    def _customer_documentation(extracted_details: Dict[str, Any], status: Optional[str]) -> str:
+    def _customer_documentation(
+        extracted_details: Dict[str, Any],
+        status: Optional[str],
+        max_length: Optional[int] = None,
+        zielobjekt_prefix: str = "",
+    ) -> str:
         """The A.4 entry as the auditor reads it: the Umsetzungsstatus as stated, then the
         Umsetzungserläuterung. 'Bewertung der Anforderung' is the auditor's own verdict, so
         the customer's status has to be visible here, not only mapped into that field."""
@@ -154,7 +189,12 @@ class Chapter5Runner:
             return Chapter5Runner.NO_CHECK_ENTRY
         status_text = status or str(extracted_details.get("umsetzungsstatus") or "").strip() or "nicht angegeben"
         explanation = str(extracted_details.get("umsetzungserlaeuterung") or "").strip() or "(keine Umsetzungserläuterung im A.4)"
-        return f"Umsetzungsstatus: {status_text}\n\n{explanation}"
+        header = f"{zielobjekt_prefix}Umsetzungsstatus: {status_text}\n\n"
+        if max_length is not None and len(header) + len(explanation) > max_length:
+            budget = max(0, max_length - len(header) - 1)
+            explanation = (explanation[:budget].rstrip() + "…") if budget > 0 else "…"
+            return (header + explanation)[:max_length]
+        return f"{header}{explanation}"
 
     def _generate_control_checklist(self, chapter_4_data: Dict[str, Any], extracted_data_map: Dict[Tuple[str, str], Dict[str, Any]]) -> Dict[str, Any]:
         """
@@ -430,20 +470,36 @@ class Chapter5Runner:
         return BEWERTUNG_BY_STATUS[STATUS_TEILWEISE]
 
     def _customer_documentation_for(self, entries: List[Dict[str, Any]]) -> str:
-        """The A.4 side of a measure for the checklist: one entry as in 5.5.2, several entries as
-        one block per Zielobjekt, so the auditor sees where the measure is open."""
+        """Render A.4 entries in 5.5.2 format within a 300-character cell budget, keeping
+        Zielobjekt identity when a measure spans several Zielobjekte."""
         if len(entries) == 1:
             entry = entries[0]
-            return (
-                f"Anforderung {entry.get('id')} im Grundschutz-Check (Zielobjekt {entry.get('zielobjekt_kuerzel') or 'unbekannt'}): "
-                f"{entry.get('titel') or ''}\n{self._customer_documentation(entry, normalize_status(entry.get('umsetzungsstatus')))}"
+            return self._customer_documentation(
+                entry,
+                normalize_status(entry.get("umsetzungsstatus")),
+                max_length=300,
             )
-        lines = [f"Anforderung {entries[0].get('id')} im Grundschutz-Check für {len(entries)} Zielobjekte: {entries[0].get('titel') or ''}"]
+        # Share the 300-char cell budget across blocks; if there are many Zielobjekte, cap the
+        # joined output cleanly at 300 chars as a final guard.
+        separator = "\n\n"
+        per_entry = max(60, (300 - len(separator) * (len(entries) - 1)) // len(entries))
+        blocks = []
         for entry in entries:
-            explanation = str(entry.get("umsetzungserlaeuterung") or "").strip() or "(keine Umsetzungserläuterung im A.4)"
-            name = f" ({entry.get('zielobjekt_name')})" if entry.get("zielobjekt_name") and entry.get("zielobjekt_name") != entry.get("zielobjekt_kuerzel") else ""
-            lines.append(f"- {entry.get('zielobjekt_kuerzel') or 'Zielobjekt unbekannt'}{name}: {self._status_of(entry)}. {explanation}")
-        return "\n".join(lines)
+            kuerzel = entry.get("zielobjekt_kuerzel") or "Zielobjekt unbekannt"
+            name = entry.get("zielobjekt_name")
+            zo_label = f"{kuerzel} ({name})" if name and name != kuerzel else kuerzel
+            blocks.append(
+                self._customer_documentation(
+                    entry,
+                    normalize_status(entry.get("umsetzungsstatus")),
+                    max_length=per_entry,
+                    zielobjekt_prefix=f"Zielobjekt {zo_label} — ",
+                )
+            )
+        joined = separator.join(blocks)
+        if len(joined) > 300:
+            joined = joined[:299].rstrip() + "…"
+        return joined
 
     def _generate_risikoanalyse_checklist(
         self,
@@ -473,18 +529,47 @@ class Chapter5Runner:
                 matched += 1
                 bewertung = self._aggregate_bewertung(entries)
                 doku = self._customer_documentation_for(entries)
+                auditfeststellungen = []
+                open_entries = [
+                    entry for entry in entries
+                    if normalize_status(entry.get("umsetzungsstatus")) not in (STATUS_JA, STATUS_ENTBEHRLICH)
+                ]
+                dispensable_entries = [
+                    entry for entry in entries
+                    if normalize_status(entry.get("umsetzungsstatus")) == STATUS_ENTBEHRLICH
+                ]
+                if open_entries:
+                    auditfeststellungen.append(
+                        f"Die zusätzliche Maßnahme ist im IT-Grundschutz-Check nicht als umgesetzt gekennzeichnet: "
+                        f"{self._measure_label(measure, open_entries)}."
+                    )
+                if dispensable_entries:
+                    auditfeststellungen.append(
+                        f"Die zusätzliche Maßnahme ist im IT-Grundschutz-Check als 'entbehrlich' gekennzeichnet, "
+                        f"obwohl die Risikoanalyse sie festlegt: {self._measure_label(measure, dispensable_entries)}."
+                    )
+                auditfeststellung = " ".join(auditfeststellungen)
             else:
                 bewertung = ""
                 doku = "Keine Angabe zu dieser Maßnahme im Grundschutz-Check (A.4) gefunden."
                 if measure.get("fundstelle"):
                     doku = f"In der Risikoanalyse als Maßnahme enthalten ({measure['fundstelle']}). {doku}"
+                elif measure.get("in_risikoanalyse"):
+                    doku = f"In der Risikoanalyse als Maßnahme enthalten. {doku}"
+                if measure.get("in_risikoanalyse"):
+                    auditfeststellung = (
+                        f"Die zusätzliche Maßnahme aus der Risikoanalyse ist im IT-Grundschutz-Check nicht auffindbar: "
+                        f"{self._measure_label(measure)}."
+                    )
+                else:
+                    auditfeststellung = ""
             massnahmen_pruefungen_list.append({
                 "massnahme": row.get("Maßnahme", "N/A"),
                 "zielobjekt": row.get("Zielobjekt", "N/A"),
                 "bewertung": bewertung,
                 "dokuAntragsteller": doku,
                 "pruefmethode": { "D": False, "I": False, "C": False, "S": False, "A": False, "B": False },
-                "auditfeststellung": "",
+                "auditfeststellung": auditfeststellung,
                 "abweichungen": ""
             })
 
@@ -496,19 +581,35 @@ class Chapter5Runner:
         of the Risikoanalyse measure with the same wording, else the wording alone."""
         text = f"{row.get('Maßnahme') or ''} {row.get('Risikoanalyse') or ''}"
         quoted = _REQUIREMENT_ID_RE.search(text)
-        measure = {"bezeichnung": str(row.get("Maßnahme") or "").strip(), "zielobjekt": str(row.get("Zielobjekt") or "").strip(),
-                   "anforderung_id": quoted.group(1) if quoted else "", "fundstelle": ""}
-        if measure["anforderung_id"]:
+        quoted_id = quoted.group(1) if quoted else ""
+        bezeichnung = str(row.get("Maßnahme") or "").strip()
+        zielobjekt = str(row.get("Zielobjekt") or "").strip()
+        measure = {
+            "bezeichnung": bezeichnung,
+            "zielobjekt": zielobjekt,
+            "anforderung_id": quoted_id,
+            "fundstelle": "",
+            "in_risikoanalyse": False,
+        }
+        if quoted_id:
+            same_id = [m for m in massnahmen if m.get("anforderung_id") == quoted_id]
+            if len(same_id) > 1:
+                keys = self._zielobjekt_keys(zielobjekt)
+                same_id = [m for m in same_id if normalize_key(m.get("zielobjekt")) in keys] or same_id
+            if same_id:
+                measure["fundstelle"] = same_id[0].get("fundstelle") or ""
+                measure["in_risikoanalyse"] = True
             return measure
-        wording = normalize_key(measure["bezeichnung"])
+        wording = normalize_key(bezeichnung)
         same = [m for m in massnahmen if len(wording) >= 6 and (normalize_key(m["bezeichnung"]) == wording
                 or normalize_key(m["bezeichnung"]) in wording or wording in normalize_key(m["bezeichnung"]))]
         if len(same) > 1:
-            keys = self._zielobjekt_keys(measure["zielobjekt"])
+            keys = self._zielobjekt_keys(zielobjekt)
             same = [m for m in same if normalize_key(m["zielobjekt"]) in keys] or same
         if len(same) == 1:
             measure["anforderung_id"] = same[0]["anforderung_id"]
             measure["fundstelle"] = same[0]["fundstelle"]
+            measure["in_risikoanalyse"] = True
         return measure
 
     async def _generate_risikoanalyse_zusammenfassung(
@@ -662,7 +763,85 @@ class Chapter5Runner:
                     ),
                 })
 
-        return {name: {"answers": answers, **finding_payload(findings, "Alle Prüfungen zu den zusätzlichen Maßnahmen der Risikoanalyse waren erfolgreich.")}}
+        section_assessment = self._risikoanalyse_assessment(answers, massnahmen, entries_found)
+        payload = finding_payload(
+            findings,
+            "Alle dokumentenbasierten Prüfungen zu den zusätzlichen Maßnahmen der Risikoanalyse waren erfolgreich.",
+        )
+        if "finding" in payload:
+            payload["finding"]["assessment"] = section_assessment
+        elif payload.get("findings"):
+            payload["findings"][0].setdefault("assessment", section_assessment)
+        return {name: {"answers": answers, **payload}}
+
+    @staticmethod
+    def _risikoanalyse_assessment(
+        answers: List[Optional[bool]],
+        massnahmen: Optional[List[Dict[str, Any]]],
+        entries_found: int,
+    ) -> str:
+        """Concise evidence-bounded assessment for 5.6.1 without repeating Chapter 7 details."""
+        q1 = answers[0] if len(answers) > 0 else None
+        q2 = answers[1] if len(answers) > 1 else None
+        parts = []
+        if q1 is None:
+            parts.append("Aus den vorliegenden Dokumenten gehen keine zusätzlichen Maßnahmen der Risikoanalyse hervor.")
+        elif massnahmen:
+            parts.append(
+                f"{len(massnahmen)} zusätzliche Maßnahme(n) wurden gegen den IT-Grundschutz-Check geprüft "
+                f"({entries_found} zugeordnete A.4-Einträge)."
+            )
+        if q2 is None:
+            parts.append("Die Vor-Ort-Verifikation des tatsächlichen Umsetzungszustands steht noch aus.")
+        return " ".join(parts)
+
+    @staticmethod
+    def _risikoanalyse_votum(zusammenfassung: Dict[str, Any]) -> str:
+        """Evidence-bounded 5.6.3 Votum: separates deviations, recommendations, and pending on-site checks."""
+        active = list(zusammenfassung.get("findings") or [])
+        if not active and isinstance(zusammenfassung.get("finding"), dict):
+            single = zusammenfassung["finding"]
+            if single.get("category") != "OK":
+                active = [single]
+        deviations = [f for f in active if f.get("category") in ("AS", "AG")]
+        recommendations = [f for f in active if f.get("category") == "E"]
+
+        answers = zusammenfassung.get("answers") or []
+        q1 = answers[0] if len(answers) > 0 else None
+        q2 = answers[1] if len(answers) > 1 else None
+        pending_note = (
+            " Die Vor-Ort-Prüfung des tatsächlichen Umsetzungszustands steht noch aus."
+            if q2 is None else ""
+        )
+
+        if deviations and recommendations:
+            return (
+                "Bei der Prüfung der zusätzlichen Maßnahmen der Risikoanalyse anhand der vorliegenden "
+                f"Dokumente wurden Abweichungen sowie Empfehlungen festgestellt.{pending_note}"
+            )
+        if deviations:
+            return (
+                "Bei der Prüfung der zusätzlichen Maßnahmen der Risikoanalyse anhand der vorliegenden "
+                f"Dokumente wurden Abweichungen festgestellt.{pending_note}"
+            )
+        if recommendations:
+            return (
+                "Bei der Prüfung der zusätzlichen Maßnahmen der Risikoanalyse wurden keine Abweichungen, "
+                f"jedoch Empfehlungen festgestellt.{pending_note}"
+            )
+        if q2 is False:
+            return "Bei der Vor-Ort-Prüfung der Risikoanalyse wurden Abweichungen beim Umsetzungszustand festgestellt."
+        if q1 is None:
+            return (
+                "Aus den vorliegenden Dokumenten gehen keine zusätzlichen Maßnahmen der Risikoanalyse hervor; "
+                "für eine abschließende Bewertung reichen die Nachweise ohne Prüfung vor Ort noch nicht aus."
+            )
+        if q2 is None:
+            return (
+                "Anhand der vorliegenden Dokumente sind die zusätzlichen Maßnahmen der Risikoanalyse ohne "
+                "Abweichungen nachgewiesen; die Vor-Ort-Prüfung des tatsächlichen Umsetzungszustands steht noch aus."
+            )
+        return "Bei der Prüfung der Risikoanalyse wurden keine Abweichungen festgestellt."
 
     async def run(self, force_overwrite: bool = False) -> dict:
         """
@@ -686,6 +865,9 @@ class Chapter5Runner:
         risiko_result = self._generate_risikoanalyse_checklist(chapter_4_data, extracted_check_data_map, massnahmen or [])
         zusammenfassung = await self._generate_risikoanalyse_zusammenfassung(chapter_4_data, extracted_check_data_map, massnahmen)
         risiko_result["risikoanalyseA5"].update(zusammenfassung)
+        risiko_result["risikoanalyseA5"]["ergebnisDerRisikoanalyse"] = {
+            "votum": self._risikoanalyse_votum(zusammenfassung["zusammenfassungDerRisikoanalyse"])
+        }
 
         final_result = {**checklist_result, **risiko_result}
         

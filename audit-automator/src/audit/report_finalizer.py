@@ -9,18 +9,18 @@ the audit plan in chapter 4 the audit has already been scheduled by.
 
 Deterministic first, the model on the residual:
   * rows with identical text (after normalising) are duplicates by code;
-  * the model groups the semantic duplicates in ONE call over all rows of chapter 7.2 and
-    names the most comprehensive finding of each group; the checker re-judges the groups;
+  * the model groups semantic duplicates and qualifying recommendation summaries (> 7 similar
+    current recommendations showing a structural problem) in ONE call over all rows of
+    chapter 7.2; the checker re-judges the groups;
   * code applies a group only at or above FINALIZER_CONFIDENCE_THRESHOLD and only with IDs
     it sent, closes a superseded finding of the previous audit with a reference to the
     newer one, drops a new finding contained in an existing one, renumbers the remaining
-    new findings per category after the previous audit's numbers, and writes the final
-    number into every "Feststellung:" item of the chapters;
+    new findings per category after the previous audit's numbers, and updates references
+    across the chapters without duplicating Chapter 7 descriptions;
   * the same model call names the open findings of the previous audit that concern the
     document review (A.0 to A.6); those the current audit did not find again are closed,
     since the documents have been reviewed in full.
 """
-import difflib
 import hashlib
 import json
 import logging
@@ -32,6 +32,20 @@ from google.cloud.exceptions import NotFound
 
 from src.assets_loader import load_asset_json
 from src.audit.report_generator import ReportGenerator
+from src.audit.report_references import (
+    CHAPTER_7_EMBEDDED_REF_RE,
+    ID_RE,
+    canonical_id,
+    centralize_findings,
+    extract_prose_reference_ids,
+    fallback_assessment,
+    is_compliance_question,
+    is_reference_prose_item,
+    reference_text,
+    remap_prose_reference_ids,
+    update_reference_text,
+    validate_report_references,
+)
 from src.clients.ai_client import AiClient, current_stage
 from src.clients.gcs_client import GcsClient
 from src.config import AppConfig
@@ -40,6 +54,7 @@ from src.constants import (
     FINALIZER_BASE,
     FINALIZER_CONFIDENCE_THRESHOLD,
     FINALIZER_MAX_NEW_PER_GROUP,
+    FINALIZER_RECOMMENDATION_AG_THRESHOLD,
     PROMPT_CONFIG_PATH,
     REPORT_FILE_PREFIX,
     RESULTS_BASE,
@@ -66,8 +81,6 @@ _FINDING_TEXT_RE = re.compile(r"^\[(AG|AS|E|OK)(?:-\d+)?\]\s*(.*)$", re.DOTALL)
 # Old reports repeat the number inside the text ("AG-8.: ..."); it is no part of the content.
 _LEADING_ID_RE = re.compile(r"^(ag|as|e)-\d+\s*\.?\s*:?\s*")
 _NON_WORD_RE = re.compile(r"[^0-9a-zäöüß]+")
-# Near-identical texts (a hand edit of one copy) still count as the same finding.
-_CHAPTER_MATCH_RATIO = 0.9
 
 
 def normalize_text(text: Any) -> str:
@@ -102,6 +115,8 @@ class Finding:
     open: bool                    # status does not say the finding is done
     row: Dict[str, Any]
     order: int                    # position over all tables, for stable sorting
+    aliases: List[str] = field(default_factory=list)
+    ag_summary: bool = False
     final_id: Optional[str] = None
     folded_into: Optional[str] = None   # key of the finding this one is dropped in favour of
     closed_by: Optional[str] = None     # key of the newer finding this previous one yields to
@@ -115,21 +130,50 @@ class Finding:
 
 @dataclass
 class Decision:
-    """One duplicate group and what became of it."""
+    """One duplicate or recommendation-summary group and what became of it."""
     ids: List[str]
     behalten: str
     konfidenz: float
     begruendung: str
     quelle: str                   # "deterministisch" | "modell"
+    art: str = "duplikat"
+    zusammenfassung: str = ""
     status: str = "offen"
     wirkung: List[str] = field(default_factory=list)
 
     def as_dict(self) -> Dict[str, Any]:
         return {
             "ids": self.ids, "behalten": self.behalten, "konfidenz": self.konfidenz,
-            "begruendung": self.begruendung, "quelle": self.quelle, "status": self.status,
+            "begruendung": self.begruendung, "quelle": self.quelle, "art": self.art,
+            "zusammenfassung": self.zusammenfassung, "status": self.status,
             "wirkung": self.wirkung,
         }
+
+
+def _validate_input_table_ids(report: Dict[str, Any]) -> None:
+    """Reject malformed, wrong-table or same-origin duplicate Chapter 7.2 IDs before grouping.
+
+    A cross-origin collision (previous 'E-01' vs unfinalized new 'E-1') is allowed on input
+    because `_assign_numbers` renumbers new findings after previous ones; `validate_report_references`
+    still enforces strict global uniqueness on the finalized output.
+    """
+    tables = report["bsiAuditReport"]["anhang"]["abweichungenUndEmpfehlungen"]
+    seen_by_origin: Dict[Tuple[bool, str], str] = {}
+    errors: List[str] = []
+    for category, table_key in FINDINGS_TABLES.items():
+        for row in tables.get(table_key, {}).get("table", {}).get("rows", []):
+            nummer = row.get("Nummer")
+            if not isinstance(nummer, str) or not ID_RE.fullmatch(nummer.strip()) or not nummer.strip().startswith(category + "-"):
+                errors.append(f"Invalid Chapter 7 ID {nummer!r} in {table_key}")
+                continue
+            previous = str(row.get("Quelle (Kapitel)") or "").startswith(PREVIOUS_SOURCE_PREFIX)
+            canon = canonical_id(nummer.strip())
+            origin_key = (previous, canon)
+            if origin_key in seen_by_origin:
+                errors.append(f"Duplicate Chapter 7 ID: {nummer}")
+            seen_by_origin[origin_key] = nummer
+    if errors:
+        raise ValueError("Report reference validation failed: " + "; ".join(errors))
 
 
 def collect_findings(report: Dict[str, Any]) -> List[Finding]:
@@ -171,6 +215,11 @@ def deterministic_groups(findings: List[Finding]) -> List[Decision]:
     decisions = []
     for members in by_text.values():
         if len(members) < 2:
+            continue
+        if (len(members) > FINALIZER_RECOMMENDATION_AG_THRESHOLD
+                and all(not member.previous and member.category == "E" for member in members)):
+            # More than 7 repeated current recommendations may indicate a structural AG;
+            # let the model evaluate them instead of collapsing them into one E.
             continue
         keep = _oldest(members)
         current = [m for m in members if not m.previous]
@@ -226,7 +275,9 @@ class ReportFinalizer:
         self.gcs_client = gcs_client
         self.ai_client = ai_client
         stage_config = load_asset_json(PROMPT_CONFIG_PATH)["stages"][STAGE_NAME]["duplikate"]
-        self.prompt_template: str = stage_config["prompt"]
+        self.prompt_template: str = "\n\n".join(filter(None, (
+            stage_config["prompt"], stage_config.get("ag_zusammenfassung", "")
+        )))
         self.schema = load_asset_json(stage_config["schema_path"])
         logging.info(f"Report Finalizer initialized (confidence threshold {FINALIZER_CONFIDENCE_THRESHOLD}).")
 
@@ -334,9 +385,11 @@ class ReportFinalizer:
                 confidence = float(group.get("konfidenz"))
             except (TypeError, ValueError):
                 confidence = 0.0
+            art = str(group.get("art") or "duplikat")
             decision = Decision(
                 ids=ids + unknown, behalten=str(group.get("behalten") or ""), konfidenz=confidence,
                 begruendung=str(group.get("begruendung") or ""), quelle="modell",
+                art=art, zusammenfassung=str(group.get("zusammenfassung") or "").strip(),
             )
             if unknown:
                 decision.status = f"verworfen: unbekannte IDs {unknown}"
@@ -344,6 +397,21 @@ class ReportFinalizer:
                 decision.status = "verworfen: weniger als zwei Feststellungen"
             elif keep is None or keep not in ids:
                 decision.status = "verworfen: 'behalten' ist keine ID der Gruppe"
+            elif art == "ag_zusammenfassung":
+                members = [findings_by_key[key] for key in ids]
+                if len(ids) <= FINALIZER_RECOMMENDATION_AG_THRESHOLD:
+                    decision.status = (
+                        f"manuell pruefen: AG-Zusammenfassung erfordert mehr als "
+                        f"{FINALIZER_RECOMMENDATION_AG_THRESHOLD} Empfehlungen"
+                    )
+                elif any(member.previous or member.category != "E" for member in members):
+                    decision.status = "manuell pruefen: AG-Zusammenfassung nur aus aktuellen Empfehlungen zulässig"
+                elif not decision.zusammenfassung:
+                    decision.status = "manuell pruefen: AG-Zusammenfassung ohne Zusammenfassungstext"
+                else:
+                    decision.behalten = keep
+            elif art != "duplikat":
+                decision.status = f"verworfen: unbekannte Gruppenart '{art}'"
             else:
                 decision.behalten = keep
                 guard = self._group_guard(ids, keep, findings_by_key)
@@ -387,6 +455,52 @@ class ReportFinalizer:
             if not members:
                 decision.status = "uebersprungen: alle Mitglieder bereits durch eine fruehere Gruppe aufgeloest"
                 continue
+            if decision.art == "ag_zusammenfassung":
+                summary_members = [keep, *members]
+                if len(summary_members) <= FINALIZER_RECOMMENDATION_AG_THRESHOLD:
+                    decision.status = (
+                        f"manuell pruefen: AG-Zusammenfassung erfordert mehr als "
+                        f"{FINALIZER_RECOMMENDATION_AG_THRESHOLD} aktive Empfehlungen"
+                    )
+                    continue
+                if any(member.previous or member.category != "E" for member in summary_members):
+                    decision.status = "manuell pruefen: AG-Zusammenfassung nur aus aktuellen Empfehlungen zulässig"
+                    continue
+                if not decision.zusammenfassung:
+                    decision.status = "manuell pruefen: AG-Zusammenfassung ohne Zusammenfassungstext"
+                    continue
+                keep.aliases.append(keep.description)
+                sources = list(dict.fromkeys(
+                    part.strip()
+                    for member in summary_members
+                    for part in str(member.source or "").split(",")
+                    if part.strip()
+                ))
+                constituent_details = list(dict.fromkeys(
+                    f"[{member.source or '?'}] {member.description.strip()}"
+                    for member in summary_members
+                    if member.description and member.description.strip()
+                ))
+                full_description = decision.zusammenfassung
+                if constituent_details and normalize_text(decision.zusammenfassung) not in {
+                    normalize_text(d) for d in constituent_details
+                }:
+                    full_description = (
+                        f"{decision.zusammenfassung} "
+                        f"(Zusammengefasste Einzelempfehlungen: {'; '.join(constituent_details)})"
+                    )
+                keep.category = "AG"
+                keep.description = full_description
+                keep.source = ", ".join(sources) or keep.source
+                keep.row.pop("Beschreibung der Empfehlung", None)
+                keep.row["Beschreibung der Abweichung"] = full_description
+                keep.row["Quelle (Kapitel)"] = keep.source
+                keep.row["Status"] = "Offen"
+                keep.row["Behebungsfrist"] = "30 Tage nach Audit"
+                keep.ag_summary = True
+                decision.wirkung.append(
+                    f"{len(summary_members)} Empfehlungen zu einer strukturellen AG zusammengefasst"
+                )
             if keep_key != decision.behalten:
                 decision.wirkung.append(f"'{decision.behalten}' ist bereits in '{keep_key}' aufgegangen; diese wird behalten")
             for member in members:
@@ -402,7 +516,10 @@ class ReportFinalizer:
                         keep.row["Status"] = f"Offen (erneut festgestellt, Kapitel {chapter})"
                         decision.wirkung.append(f"{keep_key}: Status auf 'Offen (erneut festgestellt, Kapitel {chapter})' gesetzt")
             regraded = sorted({m.category for m in members if m.previous and m.category != keep.category})
-            decision.status = f"angewendet (Neubewertung {regraded[0]} -> {keep.category})" if regraded else "angewendet"
+            if decision.art == "ag_zusammenfassung":
+                decision.status = "angewendet (E -> AG; Zusammenfassung)"
+            else:
+                decision.status = f"angewendet (Neubewertung {regraded[0]} -> {keep.category})" if regraded else "angewendet"
 
     @staticmethod
     def _close_not_refound(response: Dict[str, Any], findings_by_key: Dict[str, Finding]) -> Tuple[List[str], List[str]]:
@@ -458,73 +575,213 @@ class ReportFinalizer:
 
     def _rebuild_tables(self, report: Dict[str, Any], findings: List[Finding], findings_by_key: Dict[str, Finding]) -> None:
         tables = report["bsiAuditReport"]["anhang"]["abweichungenUndEmpfehlungen"]
+        # Map canonical ID -> final ID where unambiguous; cross-origin collisions ('E-01' previous
+        # vs 'E-1' current) keep exact string lookup first so neither shadows the other.
+        exact_map = {f.key.split("#")[0]: self._final_id_of(findings_by_key, f.key) for f in findings if ID_RE.fullmatch(f.key.split("#")[0])}
+        canonical_counts: Dict[str, int] = {}
+        for f in findings:
+            raw = f.key.split("#")[0]
+            if ID_RE.fullmatch(raw):
+                canon = canonical_id(raw)
+                canonical_counts[canon] = canonical_counts.get(canon, 0) + 1
+        canonical_map = {
+            canonical_id(f.key.split("#")[0]): self._final_id_of(findings_by_key, f.key)
+            for f in findings
+            if ID_RE.fullmatch(f.key.split("#")[0]) and canonical_counts.get(canonical_id(f.key.split("#")[0])) == 1
+        }
+
+        def remap_id_token(token: str) -> str:
+            if token in exact_map:
+                return exact_map[token]
+            return canonical_map.get(canonical_id(token), token)
+
         for category, table_key in FINDINGS_TABLES.items():
             if table_key not in tables:
                 continue
             kept = [f for f in findings if f.category == category and not f.dropped]
             for f in kept:
+                for column in DESCRIPTION_COLUMNS:
+                    if isinstance(f.row.get(column), str):
+                        # Strip only an explicit self-ID prefix with '.' or ':' ('AG-8.: ...'), never 'AS-400 ...'.
+                        text = re.sub(r"^\s*(?:AG|AS|E)-\d+\s*(?:\.\s*:?|:)\s*", "", f.row[column])
+                        f.row[column] = CHAPTER_7_EMBEDDED_REF_RE.sub(
+                            lambda m: remap_id_token(m.group("id")), text
+                        )
                 f.row["Nummer"] = f.final_id
                 if f.closed_by:
                     f.row["Status"] = f"Geschlossen, siehe {self._final_id_of(findings_by_key, f.closed_by)}"
+                elif isinstance(f.row.get("Status"), str):
+                    f.row["Status"] = ID_RE.sub(lambda m: remap_id_token(m.group()), f.row["Status"])
             kept.sort(key=lambda f: (parse_finding_id(f.final_id)[1] or 10**9, f.order))
             tables[table_key].setdefault("table", {})["rows"] = [f.row for f in kept]
 
     # ------------------------------------------------------------------ chapter texts
     def _reference_chapters(self, report: Dict[str, Any], findings: List[Finding],
                             findings_by_key: Dict[str, Finding]) -> Tuple[List[Dict[str, Any]], List[str]]:
-        """Writes the final number into every Feststellung item outside chapter 7."""
+        """Resolve legacy findings and remap explicit references in designated reference fields only."""
         by_text: Dict[str, List[Finding]] = {}
         for f in findings:
-            by_text.setdefault(normalize_text(f.description), []).append(f)
+            for desc in (f.description, *f.aliases):
+                if desc:
+                    by_text.setdefault(normalize_text(desc), []).append(f)
         references, unmatched = [], []
 
-        def match(category: str, text: str) -> Tuple[Optional[Finding], str]:
+        def match_legacy(category: str, text: str) -> Tuple[Optional[Finding], str]:
             norm = normalize_text(text)
             exact = by_text.get(norm, [])
-            same_category = [f for f in exact if f.category == category]
+            same_category = [f for f in exact if f.category == category or (category == "E" and f.ag_summary)]
             if same_category:
                 return same_category[0], "exakt"
-            if exact:
-                return exact[0], "exakt (andere Kategorie)"
-            # The auditor appended a remark to one copy: the shorter text opens the longer one.
-            for f in findings:
-                row_norm = normalize_text(f.description)
-                if len(row_norm) >= 40 and (norm.startswith(row_norm) or row_norm.startswith(norm)):
-                    return f, "enthalten"
-            best, best_ratio = None, 0.0
-            for f in findings:
-                ratio = difflib.SequenceMatcher(None, norm, normalize_text(f.description)).ratio()
-                if ratio > best_ratio:
-                    best, best_ratio = f, ratio
-            if best is not None and best_ratio >= _CHAPTER_MATCH_RATIO:
-                return best, f"aehnlich {best_ratio:.2f}"
             return None, ""
 
-        def walk(node: Any, path: str) -> None:
+        exact_old: Dict[str, Finding] = {}
+        canonical_old: Dict[str, Optional[Finding]] = {}
+        for f in findings:
+            raw = f.key.split("#")[0]
+            if ID_RE.fullmatch(raw):
+                exact_old[raw] = f
+                canon = canonical_id(raw)
+                canonical_old[canon] = None if canon in canonical_old else f
+
+        def lookup_old(token: str) -> Optional[Finding]:
+            if token in exact_old:
+                return exact_old[token]
+            return canonical_old.get(canonical_id(token))
+
+        def survivor_of(finding: Finding) -> Finding:
+            cur = finding
+            seen = set()
+            while cur.key not in seen and (cur.folded_into or cur.closed_by):
+                seen.add(cur.key)
+                cur = findings_by_key[cur.folded_into or cur.closed_by]
+            return cur
+
+        def remap_prose(text: str) -> Tuple[str, List[Finding]]:
+            touched: List[Finding] = []
+
+            def replace_one(value: str) -> str:
+                finding = lookup_old(value)
+                if finding is None:
+                    raise ValueError(f"Report reference validation failed: missing ID {value}")
+                touched.append(survivor_of(finding))
+                return self._final_id_of(findings_by_key, finding.key)
+
+            return remap_prose_reference_ids(text, replace_one), touched
+
+        def remap_bare_ids(text: str) -> str:
+            def replace_id(m):
+                value = m.group()
+                finding = lookup_old(value)
+                if finding is None:
+                    raise ValueError(f"Report reference validation failed: missing ID {value}")
+                return self._final_id_of(findings_by_key, finding.key)
+            return ID_RE.sub(replace_id, text)
+
+        def sync_promoted_ag_answers(content: Optional[list], survivors: List[Finding]) -> bool:
+            if not content or not any(s.ag_summary for s in survivors):
+                return False
+            compliance = [item for item in content if is_compliance_question(item)]
+            if len(compliance) == 1 and compliance[0].get("answer") is True:
+                compliance[0]["answer"] = False
+                return True
+            return False
+
+        def walk(node: Any, path: str, chapter: str, content: Optional[list] = None) -> None:
             if isinstance(node, dict):
+                local_content = node.get("content") if isinstance(node.get("content"), list) else content
                 if node.get("type") == "finding" and isinstance(node.get("findingText"), str):
+                    if "findingReferences" in node:
+                        refs = node["findingReferences"]
+                        visible = extract_prose_reference_ids(node["findingText"])
+                        if (not isinstance(refs, list)
+                                or any(not isinstance(ref, str) or not ID_RE.fullmatch(ref) for ref in refs)
+                                or len(refs) != len(set(refs))
+                                or {canonical_id(r) for r in refs} != {canonical_id(v) for v in visible}):
+                            raise ValueError(f"Report reference validation failed: inconsistent targets at {path}")
+                        old_fallback = fallback_assessment(local_content or [])
+                        remapped_text, survivors = remap_prose(node["findingText"])
+                        remapped_refs = list(dict.fromkeys(remap_bare_ids(ref) for ref in refs))
+                        flipped = sync_promoted_ag_answers(local_content, survivors)
+                        if flipped and old_fallback and old_fallback in remapped_text:
+                            remapped_text = remapped_text.replace(old_fallback, fallback_assessment(local_content or ""), 1)
+                        node["findingReferences"] = remapped_refs
+                        node["findingText"] = update_reference_text(remapped_text, remapped_refs)
+                        references.append({"path": path, "final_ids": remapped_refs, "match": "id"})
+                        return
                     m = _FINDING_TEXT_RE.match(node["findingText"])
                     if m and m.group(1) != "OK" and m.group(2).strip():
                         category, text = m.group(1), m.group(2).strip()
-                        finding, how = match(category, text)
+                        explicit = ID_RE.findall(node["findingText"].split("]", 1)[0])
+                        if explicit:
+                            target = lookup_old(explicit[0])
+                            valid_cat = target is not None and (
+                                target.category == category or (category == "E" and target.ag_summary)
+                            )
+                            valid_desc = target is not None and normalize_text(text) in {
+                                normalize_text(d) for d in (target.description, *target.aliases) if d
+                            }
+                            if not valid_cat or not valid_desc:
+                                raise ValueError(f"Report reference validation failed: incorrect target at {path}")
+                            finding, how = target, "id"
+                        else:
+                            finding, how = match_legacy(category, text)
                         if finding is None:
                             unmatched.append(path)
-                            logging.warning(f"No chapter 7.2 row matches the Feststellung at {path}; its number stays open.")
+                            logging.error(f"No unambiguous chapter 7.2 row matches the Feststellung at {path}.")
                         else:
+                            surv = survivor_of(finding)
                             final_id = self._final_id_of(findings_by_key, finding.key)
-                            node["findingText"] = f"[{final_id}] {text}"
+                            sync_promoted_ag_answers(local_content, [surv])
+                            assessment = node.pop("assessment", "") or fallback_assessment(local_content or [])
+                            node["findingReferences"] = [final_id]
+                            node["findingText"] = " ".join(filter(None, (assessment, reference_text([final_id]))))
                             references.append({"path": path, "finding": finding.key, "final_id": final_id, "match": how})
+                    elif not m or m.group(1) == "OK":
+                        node["findingText"], _ = remap_prose(node["findingText"])
                     return
-                for k, v in node.items():
-                    walk(v, f"{path}.{k}")
+
+                if node.get("type") == "prose" and isinstance(node.get("text"), str):
+                    if is_reference_prose_item(chapter, node):
+                        if "findingReferences" in node:
+                            refs = node["findingReferences"]
+                            visible = extract_prose_reference_ids(node["text"])
+                            if (not isinstance(refs, list)
+                                    or any(not isinstance(ref, str) or not ID_RE.fullmatch(ref) for ref in refs)
+                                    or len(refs) != len(set(refs))
+                                    or {canonical_id(r) for r in refs} != {canonical_id(v) for v in visible}):
+                                raise ValueError(f"Report reference validation failed: inconsistent targets at {path}")
+                            remapped_text, _ = remap_prose(node["text"])
+                            remapped_refs = list(dict.fromkeys(remap_bare_ids(ref) for ref in refs))
+                            node["findingReferences"] = remapped_refs
+                            node["text"] = update_reference_text(remapped_text, remapped_refs, summary=True)
+                        else:
+                            remapped_text, _ = remap_prose(node["text"])
+                            found_refs = extract_prose_reference_ids(remapped_text)
+                            if found_refs:
+                                node["findingReferences"] = found_refs
+                                remapped_text = update_reference_text(remapped_text, found_refs, summary=True)
+                            node["text"] = remapped_text
+                    return
+
+                for k, v in list(node.items()):
+                    if k == "table":
+                        continue
+                    field_path = f"{path}.{k}"
+                    if k == "gesamteinschaetzung" and isinstance(v, str):
+                        node[k], _ = remap_prose(v)
+                    elif k == "abweichungen" and isinstance(v, str):
+                        node[k] = remap_bare_ids(v)
+                    elif isinstance(v, (dict, list)):
+                        walk(v, field_path, chapter, local_content)
             elif isinstance(node, list):
                 for i, v in enumerate(node):
-                    walk(v, f"{path}[{i}]")
+                    if isinstance(v, (dict, list)):
+                        walk(v, f"{path}[{i}]", chapter, content)
 
         root = report["bsiAuditReport"]
         for chapter, content in root.items():
-            if chapter != "anhang":
-                walk(content, f"bsiAuditReport.{chapter}")
+            if chapter not in ("titlePage", "allgemeines", "erstellungEinesPruefplans", "anhang"):
+                walk(content, f"bsiAuditReport.{chapter}", chapter)
         return references, unmatched
 
     # ------------------------------------------------------------------ chapters 5.3 / 5.4
@@ -597,6 +854,7 @@ class ReportFinalizer:
     # ------------------------------------------------------------------ orchestration
     async def finalize(self, report: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Returns the finalized report (the input dict, modified) and the decision log."""
+        _validate_input_table_ids(report)
         findings = collect_findings(report)
         findings_by_key = {f.key: f for f in findings}
         previous = sum(1 for f in findings if f.previous)
@@ -623,6 +881,10 @@ class ReportFinalizer:
         self._rebuild_tables(report, findings, findings_by_key)
         references, unmatched = self._reference_chapters(report, findings, findings_by_key)
         behebung_counts = self._fill_behebung_und_auflagen(report, findings, findings_by_key)
+        if unmatched:
+            raise ValueError("Report reference validation failed: unresolved findings at " + ", ".join(unmatched))
+        centralize_findings(report)
+        validate_report_references(report)
         logging.info(
             f"5.3/5.4: {behebung_counts['behebung_questions']} question(s) answered, "
             f"{behebung_counts['previous_open_deviations']} previous deviation(s) and "
@@ -695,6 +957,7 @@ class ReportFinalizer:
 
         if not ReportGenerator._validate_report_against_schema(report):
             raise ValueError("The finalized report failed schema validation; nothing was written (see the log above).")
+        validate_report_references(report)
         await self.gcs_client.write_json_async(report, output_path)
         logging.info(f"Final report saved to {output_path}")
         return output_path

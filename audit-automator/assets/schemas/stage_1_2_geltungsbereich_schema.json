@@ -1,29 +1,44 @@
 {
-    "$schema": "http://json-schema.org/draft-07/schema#",
-    "title": "Schema for BSI Grundschutz Stage 1.2 - Scope of Certification",
-    "description": "Defines the structure for the scope description and an associated finding.",
-    "type": "object",
-    "properties": {
-      "text": {
-        "type": "string",
-        "description": "The formal text describing the scope of the audit (Geltungsbereich)."
-      },
-      "finding": {
-        "type": "object",
-        "description": "A structured finding regarding the quality and completeness of the scope definition.",
-        "properties": {
-          "category": {
-            "type": "string",
-            "description": "The category of the finding: 'AG', 'AS', 'E', or 'OK'.",
-            "enum": ["AG", "AS", "E", "OK"]
-          },
-          "description": {
-            "type": "string",
-            "description": "A detailed description of the finding related to the scope definition."
-          }
-        },
-        "required": ["category", "description"]
-      }
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Schema for BSI Grundschutz Stage 1.2 - Scope of Certification",
+  "description": "Defines the structure for the scope description and an associated finding.",
+  "type": "object",
+  "properties": {
+    "text": {
+      "type": "string",
+      "description": "The formal text describing the scope of the audit (Geltungsbereich)."
     },
-    "required": ["text", "finding"]
-  }
+    "finding": {
+      "type": "object",
+      "description": "A structured finding regarding the quality and completeness of the scope definition.",
+      "properties": {
+        "category": {
+          "type": "string",
+          "description": "The category of the finding: 'AG', 'AS', 'E', or 'OK'.",
+          "enum": [
+            "AG",
+            "AS",
+            "E",
+            "OK"
+          ]
+        },
+        "description": {
+          "type": "string",
+          "description": "A detailed description of the finding related to the scope definition."
+        },
+        "assessment": {
+          "type": "string",
+          "description": "Concise, natural German assessment of the section: positive results only where evidenced; distinguish proven deviations from insufficient evidence. Do not repeat detailed deficiencies or remedies; retain those with evidence in description exclusively for Chapter 7."
+        }
+      },
+      "required": [
+        "category",
+        "description"
+      ]
+    }
+  },
+  "required": [
+    "text",
+    "finding"
+  ]
+}

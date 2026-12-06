@@ -8,6 +8,14 @@
       "items": {
         "type": "object",
         "properties": {
+          "art": {
+            "type": "string",
+            "enum": [
+              "duplikat",
+              "ag_zusammenfassung"
+            ],
+            "description": "Dubletten werden normal zusammengeführt; eine AG-Zusammenfassung ist nur bei mehr als sieben (mindestens acht) ähnlichen aktuellen Empfehlungen zulässig."
+          },
           "ids": {
             "type": "array",
             "items": {
@@ -19,6 +27,10 @@
             "type": "string",
             "description": "Die ID der umfassendsten Feststellung der Gruppe; sie bleibt bestehen."
           },
+          "zusammenfassung": {
+            "type": "string",
+            "description": "Prägnanter Text der neuen AG mit Belegen; erforderlich für art=ag_zusammenfassung."
+          },
           "begruendung": {
             "type": "string",
             "description": "Ein bis zwei Saetze: welcher gemeinsame Sachverhalt vorliegt und warum die behaltene Feststellung die umfassendste ist."
@@ -29,6 +41,7 @@
           }
         },
         "required": [
+          "art",
           "ids",
           "behalten",
           "begruendung",

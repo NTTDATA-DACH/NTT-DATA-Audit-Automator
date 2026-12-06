@@ -287,3 +287,25 @@ def test_summary_prompts_see_list_findings_too():
         {"c": {"finding": {"category": "OK", "description": "passt"}}},
     ])
     assert text == "- [AG]: fehlt\n- [E]: empfohlen"
+
+
+def test_informationsverbund_kuerzel_resolves_pdf_verbund_without_masking_unrelated_first_object():
+    anforderungen = [_anforderung("ISMS.1.A1", "Ja", kuerzel="IV-01", name="Musterverbund")]
+    ground_truth = {
+        "zielobjekte": [{"kuerzel": "IV-01", "name": "Musterverbund"}],
+        "baustein_to_zielobjekt_mapping": {"ISMS.1": ["Informationsverbund"]},
+        "informationsverbund_name": "Musterverbund",
+    }
+    result = _run(_runner_with_check(anforderungen, ground_truth=ground_truth))
+    assert not [f for f in _findings(result) if "keine Anforderungen" in f["description"]]
+
+    # If zielobjekte[0] is an unrelated process GP-01 while Musterverbund is absent, it must still flag missing.
+    unrelated = [_anforderung("APP.1.1.A2", "Ja", kuerzel="GP-01", name="Zahlungsverkehr")]
+    bad_gt = {
+        "zielobjekte": [{"kuerzel": "GP-01", "name": "Zahlungsverkehr"}],
+        "baustein_to_zielobjekt_mapping": {"ISMS.1": ["Informationsverbund"]},
+        "informationsverbund_name": "Musterverbund",
+    }
+    bad_result = _run(_runner_with_check(unrelated, ground_truth=bad_gt))
+    assert any("Informationsverbund" in f["description"] and "keine Anforderungen" in f["description"] for f in _findings(bad_result))
+

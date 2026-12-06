@@ -174,33 +174,34 @@ def test_colliding_new_e_number_gets_a_fresh_number_and_previous_ids_stay_as_wri
 def test_chapter_items_get_the_final_number_and_ok_items_stay():
     out, log, _, _ = _finalize(_report(), NO_GROUPS)
     dp = out["bsiAuditReport"]["dokumentenpruefung"]
-    assert dp["modellierungDesInformationsverbundesA3"]["content"][1]["findingText"] == f"[AG-101] {NEW_MODELLIERUNG}"
-    assert dp["strukturanalyseA1"]["stichprobenDokuStrukturanalyse"]["content"][1]["findingText"] == f"[AG-102] {NEW_NETZPLAN}"
-    assert dp["realisierungsplanA6"]["content"][3]["findingText"] == f"[AG-103] {NEW_TERMINE}"
+    for section, value, description in [
+        (dp["modellierungDesInformationsverbundesA3"]["content"][1], "AG-101", NEW_MODELLIERUNG),
+        (dp["strukturanalyseA1"]["stichprobenDokuStrukturanalyse"]["content"][1], "AG-102", NEW_NETZPLAN),
+        (dp["realisierungsplanA6"]["content"][3], "AG-103", NEW_TERMINE),
+    ]:
+        assert section["findingReferences"] == [value]
+        assert value in section["findingText"]
+        assert description not in section["findingText"]
     assert dp["strukturanalyseA1"]["listeDerDienstleister"]["content"][1]["findingText"] == "[OK] Nichts zu bemängeln."
     assert log["counts"]["chapter_references"] == 3 and log["counts"]["chapter_unmatched"] == 0
 
 
-def test_lightly_edited_chapter_text_still_matches_its_row():
+def test_lightly_edited_legacy_detail_requires_manual_reference_resolution():
     report = _report()
     dp = report["bsiAuditReport"]["dokumentenpruefung"]
     dp["realisierungsplanA6"]["content"][3]["findingText"] = f"[AG] {NEW_TERMINE} Siehe Kapitel 3.8."
-    out, log, _, _ = _finalize(report, NO_GROUPS)
-    text = out["bsiAuditReport"]["dokumentenpruefung"]["realisierungsplanA6"]["content"][3]["findingText"]
-    assert text.startswith("[AG-103] ")
-    assert any(r["match"] == "enthalten" for r in log["chapter_references"])
+    with pytest.raises(ValueError, match="unresolved findings"):
+        _finalize(report, NO_GROUPS)
 
 
-def test_chapter_text_with_a_changed_word_still_matches_by_similarity():
+def test_changed_legacy_detail_is_not_matched_by_similarity():
     report = _report()
     dp = report["bsiAuditReport"]["dokumentenpruefung"]
     dp["modellierungDesInformationsverbundesA3"]["content"][1]["findingText"] = (
         f"[AG] {NEW_MODELLIERUNG.replace('erhebliche', 'deutliche')}"
     )
-    out, log, _, _ = _finalize(report, NO_GROUPS)
-    text = out["bsiAuditReport"]["dokumentenpruefung"]["modellierungDesInformationsverbundesA3"]["content"][1]["findingText"]
-    assert text.startswith("[AG-101] ")
-    assert any(r["match"].startswith("aehnlich") for r in log["chapter_references"])
+    with pytest.raises(ValueError, match="unresolved findings"):
+        _finalize(report, NO_GROUPS)
 
 
 # ----------------------------------------------------------------------------- model groups
@@ -214,7 +215,7 @@ def test_new_finding_contained_in_previous_one_is_dropped_and_its_chapter_points
     assert NEW_NETZPLAN not in {r["Beschreibung der Abweichung"] for r in ag.values()}
     assert ag["AG-85"]["Status"] == "Offen (erneut festgestellt, Kapitel 3)"
     text = out["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]["stichprobenDokuStrukturanalyse"]["content"][1]["findingText"]
-    assert text == f"[AG-85] {NEW_NETZPLAN}"
+    assert "AG-85" in text and NEW_NETZPLAN not in text
     # The numbers of the remaining new findings close the gap.
     assert sorted(ag) == ["AG-100", "AG-101", "AG-102", "AG-85"]
 
@@ -231,7 +232,7 @@ def test_previous_finding_superseded_by_a_more_comprehensive_new_one_is_closed_w
     assert ag["AG-100"]["Status"] == "Geschlossen, siehe AG-101"
     assert ag["AG-100"]["Beschreibung der Abweichung"] == OLD_MODELLIERUNG
     text = out["bsiAuditReport"]["dokumentenpruefung"]["modellierungDesInformationsverbundesA3"]["content"][1]["findingText"]
-    assert text == f"[AG-101] {NEW_MODELLIERUNG}"
+    assert "AG-101" in text and NEW_MODELLIERUNG not in text
     assert log["counts"]["previous_closed"] == 1
 
 
@@ -376,10 +377,157 @@ def test_prompt_carries_every_finding_and_its_origin():
 def test_prompt_placeholder_and_schema_agree_with_the_code():
     cfg = rf.load_asset_json(rf.PROMPT_CONFIG_PATH)["stages"][rf.STAGE_NAME]["duplikate"]
     assert "{findings_json}" in cfg["prompt"]
+    assert "mehr als sieben Empfehlungen" in cfg["ag_zusammenfassung"]
     schema = rf.load_asset_json(cfg["schema_path"])
-    assert set(schema["properties"]["gruppen"]["items"]["required"]) == {"ids", "behalten", "begruendung", "konfidenz"}
+    assert set(schema["properties"]["gruppen"]["items"]["required"]) == {
+        "art", "ids", "behalten", "begruendung", "konfidenz",
+    }
     assert "dokumentenpruefung_ids" in schema["required"] and "dokumentenpruefung_ids" in cfg["prompt"]
     assert "offen=true" in cfg["prompt"]
+
+
+def _recommendations(report, count):
+    rows = _rows(report, "empfehlungen")
+    # _report() already has 1 current E ("E-1", source "1"); add (count - 1) more across chapters.
+    for number in range(2, count + 1):
+        rows.append(_row(f"E-{number}", f"Wiederkehrende Empfehlung {number} in A.1 Tabelle {number}.", f"3.3.{number}", category="E"))
+    return [row["Nummer"] for row in rows if not row["Quelle (Kapitel)"].startswith("Previous")]
+
+
+def test_seven_or_fewer_similar_recommendations_remain_recommendations():
+    report = _report()
+    ids = _recommendations(report, 7)
+    response = {"gruppen": [{
+        "art": "ag_zusammenfassung", "ids": ids, "behalten": ids[0],
+        "zusammenfassung": "Zusammengefasste strukturelle Empfehlung", "konfidenz": 0.99,
+        "begruendung": "Sieben ähnliche Punkte.",
+    }]}
+
+    out, log, _, _ = _finalize(report, response)
+
+    assert all(row["Nummer"].startswith("E-") for row in _rows(out, "empfehlungen"))
+    assert not any("Zusammengefasste strukturelle Empfehlung" in row.get("Beschreibung der Abweichung", "")
+                   for row in _rows(out, "geringfuegigeAbweichungen"))
+    assert _model_decision(log)["status"].startswith("manuell pruefen: AG-Zusammenfassung erfordert mehr als 7")
+
+
+def test_more_than_seven_recommendations_become_one_consistent_ag_and_rerun_is_idempotent():
+    report = _report()
+    ids = _recommendations(report, 8)
+    section = report["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]["listeDerDienstleister"]
+    section["content"][0]["answer"] = True
+    section["content"][1]["findingText"] = "[E] Wiederkehrende Empfehlung 2 in A.1 Tabelle 2."
+    section["content"][1]["assessment"] = "Die Dienstleisterliste liegt vor."
+    summary_prose = report["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]["ergebnisDerStrukturanalyse"]["content"][0]
+    summary_prose["text"] = f"Die Strukturanalyse liegt vor. Empfehlungen: siehe Kapitel 7.2 ({', '.join(ids)})."
+
+    response = {"gruppen": [{
+        "art": "ag_zusammenfassung", "ids": ids, "behalten": ids[0],
+        "zusammenfassung": "Wiederkehrende Dokumentationsmängel in A.1 belegen ein strukturelles Problem.",
+        "konfidenz": 0.99, "begruendung": "Acht Empfehlungen weisen in dieselbe Richtung.",
+    }]}
+
+    out, log, _, _ = _finalize(report, response)
+
+    summary_rows = [
+        row for row in _rows(out, "geringfuegigeAbweichungen")
+        if response["gruppen"][0]["zusammenfassung"] in row.get("Beschreibung der Abweichung", "")
+    ]
+    assert len(summary_rows) == 1
+    ag_row = summary_rows[0]
+    assert ag_row["Nummer"].startswith("AG-")
+    assert ag_row["Status"] == "Offen"
+    assert ag_row["Behebungsfrist"] == "30 Tage nach Audit"
+    assert "3.3.2" in ag_row["Quelle (Kapitel)"] and "3.3.8" in ag_row["Quelle (Kapitel)"]
+    assert "A.1 Tabelle 2" in ag_row["Beschreibung der Abweichung"]  # constituent evidence preserved in 7.2
+    assert [row["Nummer"] for row in _rows(out, "empfehlungen")] == ["E-01"]
+
+    ref_item = out["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]["listeDerDienstleister"]["content"][1]
+    assert ref_item["findingReferences"] == [ag_row["Nummer"]]
+    assert "Die Dienstleisterliste liegt vor." in ref_item["findingText"]
+    assert f"Abweichungen: siehe Kapitel 7.2 ({ag_row['Nummer']})." in ref_item["findingText"]
+    assert response["gruppen"][0]["zusammenfassung"] not in ref_item["findingText"]
+    # Plain summary prose referencing all 8 Es deduplicates to the single AG and updates its label!
+    out_summary = out["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]["ergebnisDerStrukturanalyse"]["content"][0]
+    assert out_summary["findingReferences"] == [ag_row["Nummer"]]
+    assert f"Abweichungen: siehe Kapitel 7.2 ({ag_row['Nummer']})." in out_summary["text"]
+    assert "Empfehlungen:" not in out_summary["text"]
+    # Single compliance question in 3.3.9 flipped from True -> False upon E -> AG promotion!
+    assert out["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]["listeDerDienstleister"]["content"][0]["answer"] is False
+    assert _model_decision(log)["status"] == "angewendet (E -> AG; Zusammenfassung)"
+
+    # Idempotency check: running finalize a second time on the finalized report changes nothing.
+    import copy
+    snapshot = copy.deepcopy(out)
+    out_again, _, _, _ = _finalize(out, NO_GROUPS)
+    assert out_again == snapshot
+
+
+def test_customer_room_and_asset_ids_are_never_rewritten_during_renumbering():
+    """Regression test: 'Raum E-02' and leading 'AS-400' stay intact across renumbering."""
+    report = _report()
+    _rows(report, "empfehlungen")[:] = [_row("E-2", "AS-400 sollte migriert werden.", "1", category="E")]
+    doku_cell = report["bsiAuditReport"]["vorOrtAudit"]["verifikationDesITGrundschutzChecks"]["einzelergebnisse"]["bausteinPruefungen"][0]["anforderungen"][0]
+    doku_cell["dokuAntragsteller"] = "Umsetzungsstatus: Ja\n\nServer steht in Raum E-02 (AS-400, AG-ISMS)."
+    report["bsiAuditReport"]["erstellungEinesPruefplans"]["auditplanung"]["auswahlStandorte"]["table"]["rows"] = [
+        {"Standort": "Raum E-02"}
+    ]
+    item = report["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]["listeDerDienstleister"]["content"][1]
+    item["findingText"] = "Raum E-02 und AS-400 sind dokumentiert. Diese Feststellung ist eine Empfehlung, keine Abweichung. Empfehlungen: siehe Kapitel 7.2 (E-2)."
+    item["findingReferences"] = ["E-2"]
+
+    out, _, _, _ = _finalize(report, NO_GROUPS)
+    assert [r["Nummer"] for r in _rows(out, "empfehlungen")] == ["E-01"]
+    assert _rows(out, "empfehlungen")[0]["Beschreibung der Empfehlung"] == "AS-400 sollte migriert werden."
+    assert "Raum E-02 und AS-400 sind dokumentiert." in item["findingText"]
+    assert item["findingReferences"] == ["E-01"]
+    assert "Raum E-02" in out["bsiAuditReport"]["vorOrtAudit"]["verifikationDesITGrundschutzChecks"]["einzelergebnisse"]["bausteinPruefungen"][0]["anforderungen"][0]["dokuAntragsteller"]
+
+
+@pytest.mark.parametrize("mutation", ["missing", "duplicate", "wrong_target", "duplicate_detail"])
+def test_invalid_references_prevent_final_output(mutation):
+    report = _report()
+    if mutation == "missing":
+        report["bsiAuditReport"]["gesamtvotum"]["gesamteinschaetzung"] = "Siehe AG-999."
+    elif mutation == "duplicate":
+        _rows(report, "geringfuegigeAbweichungen").append(_row("AG-0190", "Kopie", "3"))
+    elif mutation == "wrong_target":
+        report["bsiAuditReport"]["dokumentenpruefung"]["modellierungDesInformationsverbundesA3"]["content"][1]["findingText"] = f"[AG-191] {NEW_MODELLIERUNG}"
+    else:
+        report["bsiAuditReport"]["gesamtvotum"]["gesamteinschaetzung"] = NEW_MODELLIERUNG.replace(" ", "  ").upper()
+    path = "output/results/report_261019.json"
+    gcs = _FakeGcs({path: json.dumps(report)})
+    finalizer = ReportFinalizer(_Config(), gcs, _FakeAi(NO_GROUPS))
+    if mutation == "duplicate_detail":
+        asyncio.run(finalizer.run(path))
+        saved = json.loads(gcs.stored[finalizer.output_path_for(path)])
+        assert "AG-101" in saved["bsiAuditReport"]["gesamtvotum"]["gesamteinschaetzung"]
+    else:
+        with pytest.raises(ValueError, match="reference validation failed"):
+            asyncio.run(finalizer.run(path))
+        assert finalizer.output_path_for(path) not in gcs.stored
+
+
+def test_explicit_references_and_regrading_update_across_chapters_and_chapter_seven():
+    report = _report()
+    report["bsiAuditReport"]["gesamtvotum"]["gesamteinschaetzung"] = "Siehe AG-191 und E-1."
+    item = report["bsiAuditReport"]["dokumentenpruefung"]["modellierungDesInformationsverbundesA3"]["content"][1]
+    item["findingText"] = "Die Nachweise sind geprüft. Abweichungen: siehe Kapitel 7.2 (AG-100)."
+    item["findingReferences"] = ["AG-100"]
+    rows = _rows(report, "empfehlungen")
+    rows[1]["Beschreibung der Empfehlung"] = f"E-1.: {NEW_E_SCOPE} Ergänzend siehe AG-190."
+    rows[1]["Status"] = "Offen, siehe AG-192"
+    response = {"gruppen": [{"art": "duplikat", "ids": ["AG-100", "E-1"], "behalten": "E-1",
+                            "konfidenz": 0.95, "begruendung": "Neubewertung."}]}
+
+    out, _, _, _ = _finalize(report, response)
+    assert out["bsiAuditReport"]["gesamtvotum"]["gesamteinschaetzung"] == "Siehe AG-102 und E-02."
+    assert "Die Nachweise sind geprüft." in item["findingText"]
+    assert "Empfehlungen: siehe Kapitel 7.2 (E-02)." in item["findingText"]
+    assert "Abweichungen:" not in item["findingText"]
+    row = _rows(out, "empfehlungen")[1]
+    assert row["Beschreibung der Empfehlung"] == f"{NEW_E_SCOPE} Ergänzend siehe AG-101."
+    assert row["Status"] == "Offen, siehe AG-103"
 
 
 # ----------------------------------------------------------------------------- structural guards
