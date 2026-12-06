@@ -851,7 +851,7 @@ def test_many_small_teilbefunde_make_a_deviation_and_the_ag_stays():
 
 
 @pytest.mark.parametrize("mutate, expected", [
-    (lambda parts: parts[:2], "Belege der AG fehlen in den Teilbefunden (200-2, 8.1, r-12)"),
+    (lambda parts: parts[:2], "Belege der AG fehlen in den Teilbefunden (r-12)"),
     (lambda parts: parts[:2] + [dict(parts[2], korrektur="R-12 und R-13 berichtigen.")], "Belege, die nicht in der AG stehen (r-13)"),
     (lambda parts: parts[:2] + [dict(parts[2], korrektur="")], "Teilbefund ohne Sachverhalt oder ohne Korrekturmaßnahme"),
     (lambda parts: parts[:2] + [dict(parts[2], kategorie="")], "Teilbefund ohne Einstufung"),
@@ -878,7 +878,42 @@ def test_only_deviations_of_the_current_audit_are_split(ag):
     assert not any(r.get("source_finding_id") for r in _rows(out, "empfehlungen"))
 
 
-def test_ag_that_a_duplicate_group_points_to_is_not_split():
+def test_split_does_not_fail_on_a_rule_citation_the_teilbefunde_do_not_repeat():
+    """The standard and chapter the AG cites once are not evidence a Teilbefund can lose."""
+    parts = [dict(p, beschreibung=p["beschreibung"].replace(" (BSI-Standard 200-2, Kapitel 8.1)", "")) for p in TEILBEFUNDE]
+    out, log = _finalize_split(_sammel_report(), _split_response(teilbefunde=parts))
+    decision = _split_decision(log)
+    assert decision["status"] == "angewendet (AG -> 3 E; Aufteilung)"
+    assert "Normverweis der AG nicht in den Teilbefunden wiederholt: 200-2, 8.1" in decision["wirkung"]
+
+
+def test_split_still_fails_when_a_zielobjekt_is_lost():
+    parts = [dict(p, beschreibung=p["beschreibung"].replace("SRV-01", "der Server"), korrektur=p["korrektur"].replace("SRV-01", "Den Server"))
+             for p in TEILBEFUNDE]
+    out, log = _finalize_split(_sammel_report(), _split_response(teilbefunde=parts))
+    assert _split_decision(log)["status"] == "manuell pruefen: Belege der AG fehlen in den Teilbefunden (srv-01)"
+
+
+def test_split_ag_takes_the_findings_a_duplicate_group_resolved_into_it_along():
+    """A recommendation of the previous audit closed by the AG then names the new recommendations."""
+    report = _sammel_report()
+    _rows(report, "empfehlungen").append(
+        _row("E-07", "Für APP-07 fehlt in der A.1 der Verantwortliche.", PREV, status="Offen", category="E"))
+    response = _split_response()
+    response["gruppen"] = [{
+        "art": "duplikat", "ids": ["E-07", "AG-194"], "behalten": "AG-194", "konfidenz": 0.95,
+        "begruendung": "Beide bemängeln den fehlenden Verantwortlichen für APP-07.",
+    }]
+    out, log = _finalize_split(report, response)
+    assert _split_decision(log)["status"] == "angewendet (AG -> 3 E; Aufteilung)"
+    split_off = [r["Nummer"] for r in _rows(out, "empfehlungen") if r.get("source_finding_id")]
+    assert len(split_off) == 3
+    old = next(r for r in _rows(out, "empfehlungen") if r["Nummer"] == "E-07")
+    assert old["Status"] == "Geschlossen, siehe " + ", ".join(split_off)
+
+
+def test_ag_that_closes_a_previous_deviation_is_not_dissolved():
+    """A deviation of the previous audit must not end up closed by recommendations alone."""
     response = _split_response(ag="AG-191", teilbefunde=[
         {"beschreibung": "Der Netzplan ist nicht mit der Strukturanalyse synchronisiert.", "korrektur": "Netzplan abgleichen.", "kategorie": "E"},
         {"beschreibung": "NET-07 ist doppelt vergeben.", "korrektur": "NET-07 eindeutig vergeben.", "kategorie": "E"},
@@ -888,7 +923,8 @@ def test_ag_that_a_duplicate_group_points_to_is_not_split():
         "begruendung": "Beide bemängeln den doppelt vergebenen Bezeichner NET-07.",
     }]
     out, log = _finalize_split(_sammel_report(), response)
-    assert _split_decision(log)["status"].startswith("manuell pruefen: die AG ist Teil einer Dublettengruppe")
+    assert _split_decision(log)["status"].startswith("manuell pruefen: eine Abweichung des vorherigen Audits verweist")
+    assert not any(r.get("source_finding_id") for r in _rows(out, "empfehlungen"))
 
 
 def test_split_prompt_and_schema_agree_with_the_code():
@@ -958,8 +994,8 @@ def test_ag_whose_teilbefunde_are_all_major_is_left_as_it_is():
     assert log["counts"]["ag_kept_collective"] == 1 and log["second_pass_source"] is None
 
 
-def test_split_recommendations_that_add_up_to_more_than_seven_are_an_ag_again():
-    """Many E constitute an AG, also when some of them only came out of a split."""
+def test_second_pass_does_not_sum_the_split_recommendations_up_to_an_ag_again():
+    """The count was judged per AG; summing the new recommendations up again would undo the split."""
     report = _sammel_report()
     current = _recommendations(report, 5)                      # five recommendations of the current audit
     members = current + ["AG-194/T1", "AG-194/T2", "AG-194/T3"]  # plus the three split off the AG: eight
@@ -974,12 +1010,34 @@ def test_split_recommendations_that_add_up_to_more_than_seven_are_an_ag_again():
     for key in members:
         assert f'"id": "{key}"' in ai.last_prompt              # the second pass sees the new rows
     assert '"id": "AG-194"' not in ai.last_prompt
-    summary = [r for r in _rows(out, "geringfuegigeAbweichungen") if "durchgehend lückenhaft" in r["Beschreibung der Abweichung"]]
-    assert len(summary) == 1 and "SRV-01" in summary[0]["Beschreibung der Abweichung"]
-    assert [r["Nummer"] for r in _rows(out, "empfehlungen")] == ["E-01"]
-    item = out["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]["listeDerItSysteme"]["content"]
-    assert item[1]["findingReferences"] == [summary[0]["Nummer"]]
-    assert f"Abweichungen: siehe Kapitel 7.2 ({summary[0]['Nummer']})." in item[1]["findingText"]
-    assert item[0]["answer"] is False
+    summary = next(d for d in log["decisions"] if d["art"] == "ag_zusammenfassung")
+    assert summary["status"].startswith("verworfen: der 2. Durchgang fasst abgespaltene Empfehlungen nicht")
+    assert not any("durchgehend lückenhaft" in r["Beschreibung der Abweichung"] for r in _rows(out, "geringfuegigeAbweichungen"))
+    split_off = [r for r in _rows(out, "empfehlungen") if r.get("source_finding_id")]
+    assert len(split_off) == 3 and len(_rows(out, "empfehlungen")) == 1 + 5 + 3   # previous, current, split off
     assert rf.ReportGenerator._validate_report_against_schema(out)
+
+
+def test_second_pass_folds_a_split_recommendation_that_repeats_an_existing_one():
+    report = _sammel_report()
+    _rows(report, "empfehlungen").append(
+        _row("E-2", "Für die Anwendung APP-07 fehlt in der A.1 der Verantwortliche.", "3.3.4", category="E"))
+    second = {"gruppen": [{
+        "art": "duplikat", "ids": ["E-2", "AG-194/T2"], "behalten": "E-2", "konfidenz": 0.96,
+        "begruendung": "Beide bemängeln den fehlenden Verantwortlichen für APP-07.",
+    }], "dokumentenpruefung_ids": []}
+    out, log = _finalize_split(report, None, ai=_ScriptedAi(_split_response(), second))
+    assert len([r for r in _rows(out, "empfehlungen") if r.get("source_finding_id")]) == 2
+    assert sum("APP-07" in r["Beschreibung der Empfehlung"] for r in _rows(out, "empfehlungen")) == 1
+
+
+def test_second_pass_does_not_reopen_groups_among_the_other_findings():
+    second = {"gruppen": [{
+        "art": "duplikat", "ids": ["AG-190", "AG-191"], "behalten": "AG-190", "konfidenz": 0.97,
+        "begruendung": "Beide betreffen die Strukturanalyse.",
+    }], "dokumentenpruefung_ids": []}
+    out, log = _finalize_split(_sammel_report(), None, ai=_ScriptedAi(_split_response(), second))
+    group = next(d for d in log["decisions"] if d["quelle"].startswith("modell (2. Durchgang"))
+    assert group["status"].startswith("verworfen: der 2. Durchgang prüft nur Dubletten der abgespaltenen Empfehlungen")
+    assert NEW_NETZPLAN in [r["Beschreibung der Abweichung"] for r in _rows(out, "geringfuegigeAbweichungen")]
 

@@ -133,6 +133,16 @@ def evidence_tokens(text: Any) -> Set[str]:
     return tokens
 
 
+_NORM_TOKEN_RE = re.compile(r"200-\d|\d+(?:\.\d+)+")
+
+
+def is_norm_token(token: str) -> bool:
+    """True for a token that cites the rule, not the evidence: a BSI standard ('200-2') or a
+    chapter number ('8.2.5'). The rule a collective finding cites once holds for each of its
+    Teilbefunde, so one of them not repeating it has lost nothing."""
+    return _NORM_TOKEN_RE.fullmatch(token) is not None
+
+
 def is_open_status(status: Any) -> bool:
     """True unless the status says the finding is done."""
     return not str(status or "").strip().lower().startswith(CLOSED_STATUS_PREFIXES)
@@ -554,7 +564,11 @@ class ReportFinalizer:
             else:
                 original = evidence_tokens(finding.description)
                 carried = set().union(*(evidence_tokens(f"{part['beschreibung']} {part['korrektur']}") for part in parts))
-                lost, invented = sorted(original - carried), sorted(carried - original)
+                missing = original - carried
+                lost, invented = sorted(t for t in missing if not is_norm_token(t)), sorted(carried - original)
+                norm_only = sorted(t for t in missing if is_norm_token(t))
+                if norm_only:
+                    decision.wirkung.append(f"Normverweis der AG nicht in den Teilbefunden wiederholt: {', '.join(norm_only)}")
                 if lost:
                     decision.status = f"manuell pruefen: Belege der AG fehlen in den Teilbefunden ({', '.join(lost)})"
                 elif invented:
@@ -568,9 +582,10 @@ class ReportFinalizer:
         Each small Teilbefund ('E') becomes a recommendation of its own. The major ones ('AG')
         stay the deviation: the AG keeps its row and number and now describes only them. An
         AG without a major Teilbefund is dissolved. Runs after the duplicate groups: an AG a
-        group has already resolved, or one other findings now point to, is left alone, since
-        its references would no longer be clear. The new recommendations join `findings`
-        without a number; `_assign_numbers` gives them the next free ones.
+        group has resolved into another finding is left alone. Findings that point to the AG
+        follow it to its recommendations, except that a deviation of the previous audit keeps
+        the AG it was closed by. The new recommendations join `findings` without a number;
+        `_assign_numbers` gives them the next free ones.
         """
         applied = 0
         for decision in decisions:
@@ -580,15 +595,23 @@ class ReportFinalizer:
                 decision.status = f"manuell pruefen: Konfidenz {decision.konfidenz:.2f} unter {FINALIZER_CONFIDENCE_THRESHOLD}"
                 continue
             finding = findings_by_key[decision.behalten]
-            in_group = (
-                finding.folded_into is not None or finding.closed_by is not None or finding.ag_summary
-                or any(other.folded_into == finding.key or other.closed_by == finding.key for other in findings)
-            )
-            if in_group:
-                decision.status = "manuell pruefen: die AG ist Teil einer Dublettengruppe; Aufteilung nicht eindeutig"
+            if finding.folded_into is not None or finding.closed_by is not None or finding.ag_summary:
+                decision.status = "manuell pruefen: die AG ist in einer Dublettengruppe aufgegangen; Aufteilung nicht eindeutig"
                 continue
             major = [part for part in decision.teilbefunde if part["kategorie"] == "AG"]
             minor = [part for part in decision.teilbefunde if part["kategorie"] == "E"]
+            # Findings a duplicate group resolved into this AG follow it to the recommendations.
+            # A deviation of the previous audit must not end up closed by recommendations alone.
+            old_deviation = any(
+                other.closed_by == finding.key and other.previous and other.category in ("AG", "AS")
+                for other in findings
+            )
+            if old_deviation and not major:
+                decision.status = (
+                    "manuell pruefen: eine Abweichung des vorherigen Audits verweist auf diese AG; "
+                    "ohne wesentlichen Teilbefund bliebe von ihr nur eine Empfehlung"
+                )
+                continue
             outcome = (
                 f"{len(minor)} Empfehlung(en) abgespalten, die AG bleibt mit {len(major)} wesentlichen Teilbefund(en)"
                 if major else f"AG in {len(minor)} Empfehlungen aufgeteilt"
@@ -1227,10 +1250,12 @@ class ReportFinalizer:
         splits_applied = self._apply_splits(split_decisions, findings, findings_by_key)
         decisions.extend(split_decisions)
 
-        # A split changes the rows the groups were formed over. The new recommendations may
-        # repeat existing ones, and together with those they may be more than seven pointing
-        # the same way, which makes them an AG again. So the rows as they stand now are
-        # grouped once more; this pass forms groups only and splits nothing.
+        # A split changes the rows the groups were formed over: a new recommendation may repeat
+        # an existing finding. So the rows as they stand now are grouped once more. This pass
+        # only looks for duplicates of the new recommendations. It does not sum them up to an AG
+        # again (that would undo the split and bury the single recommendations in one long
+        # text; the count was already judged per AG: more than seven Teilbefunde stay an AG),
+        # and it does not reopen what the first pass decided about the other findings.
         second_pass_source = None
         if splits_applied:
             active = [f for f in findings if not f.dropped]
@@ -1238,6 +1263,12 @@ class ReportFinalizer:
             second_decisions = self._model_decisions(second, findings_by_key)
             for decision in second_decisions:
                 decision.quelle = "modell (2. Durchgang nach Aufteilung)"
+                if decision.status != "offen":
+                    continue
+                if decision.art != "duplikat":
+                    decision.status = "verworfen: der 2. Durchgang fasst abgespaltene Empfehlungen nicht wieder zu einer AG zusammen"
+                elif not any(findings_by_key[key].split_from for key in decision.ids):
+                    decision.status = "verworfen: der 2. Durchgang prüft nur Dubletten der abgespaltenen Empfehlungen"
             logging.info(f"Second pass after {splits_applied} split(s): {len(second_decisions)} group(s) ({second_pass_source}).")
             self._apply(second_decisions, findings_by_key)
             decisions.extend(second_decisions)
