@@ -119,6 +119,39 @@ def test_repeated_markers_merge_into_one_group(grouper):
     assert [b["blockId"] for b in grouped["APP-02"]] == ["3", "4"]
 
 
+def test_find_markers_matches_headings_combining_kuerzel_and_name(grouper):
+    """'SVR-01 Main Web Server' / 'CRM Anwendung (APP-02)' are split like in the sheet parser."""
+    blocks = [
+        _text_block(1, "SVR-01 Main Web Server"),
+        _text_block(2, "content"),
+        _text_block(3, "CRM Anwendung (APP-02)"),
+        _text_block(4, "content"),
+        _text_block(5, "NET-09 - Backbone"),
+    ]
+    markers = grouper._find_zielobjekt_markers(blocks, SYSTEM_MAP)
+    assert markers == [
+        {"kuerzel": "SVR-01", "block_id": 1},
+        {"kuerzel": "APP-02", "block_id": 3},
+        {"kuerzel": "NET-09", "block_id": 5},
+    ]
+
+
+def test_find_markers_combined_heading_with_kuerzel_unknown_to_the_map(grouper):
+    blocks = [_text_block(2, "S001 Fileserver")]
+    system_map = {"zielobjekte": [{"name": "Fileserver"}]}
+    markers = grouper._find_zielobjekt_markers(blocks, system_map)
+    assert markers == [{"kuerzel": "Fileserver", "block_id": 2}]
+
+
+def test_find_markers_rejects_combined_text_that_is_not_an_exact_heading(grouper):
+    blocks = [
+        _text_block(1, "SVR-01 wird im Rechenzentrum betrieben"),  # prose, name part unknown
+        _text_block(2, "APP-02 Main Web Server"),  # Kürzel and name contradict
+        _text_block(3, "SVR-01 Main Web Server und mehr"),  # name part not exact
+    ]
+    assert grouper._find_zielobjekt_markers(blocks, SYSTEM_MAP) == []
+
+
 def test_find_markers_includes_informationsverbund_name(grouper):
     blocks = [_text_block(5, "MyVerbund")]
     system_map = {"zielobjekte": [], "informationsverbund_name": "MyVerbund"}

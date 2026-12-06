@@ -1,10 +1,12 @@
 # bsi-audit-automator/src/audit/stages/gs_extraction/block_grouper.py
 import logging
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from collections import defaultdict
 
 from src.clients.gcs_client import GcsClient
 from src.constants import FINAL_MERGED_LAYOUT_PATH, GROUPED_BLOCKS_PATH
+
+from .sheet_parser import split_kuerzel
 
 
 class BlockGrouper:
@@ -121,13 +123,13 @@ class BlockGrouper:
         markers = []
         found_identifiers = set()
 
-        # Search for exact matches of Zielobjekt Kürzel/names in block text
+        # Search for blocks whose whole text is a Zielobjekt Kürzel, name, or both combined
         for block in all_flattened_blocks:
             direct_text = ""
             if 'textBlock' in block and 'text' in block['textBlock']:
                 direct_text = block['textBlock']['text'].strip()
 
-            kuerzel = text_to_kuerzel.get(direct_text) if direct_text else None
+            kuerzel = self._resolve_marker_text(direct_text, text_to_kuerzel) if direct_text else None
             if not kuerzel:
                 continue
             if markers and markers[-1]['kuerzel'] == kuerzel:
@@ -141,6 +143,29 @@ class BlockGrouper:
             f"Unfound ({len(unfound)}): {unfound}"
         )
         return markers
+
+    @staticmethod
+    def _resolve_marker_text(text: str, text_to_kuerzel: Dict[str, str]) -> Optional[str]:
+        """Identifier for a block whose whole text is a Zielobjekt heading, else None.
+
+        Besides an exact Kürzel or name, a heading may combine both ('S001 Fileserver',
+        'Fileserver (S001)'); it is split the same way the spreadsheet parser splits it.
+        The name part must then match exactly, and the Kürzel part must not point to a
+        different Zielobjekt, so prose that merely starts with a Kürzel is no marker.
+        """
+        identifier = text_to_kuerzel.get(text)
+        if identifier:
+            return identifier
+        kuerzel_part, name_part = split_kuerzel(text)
+        if kuerzel_part == name_part:
+            return None
+        identifier = text_to_kuerzel.get(name_part)
+        if not identifier:
+            return None
+        kuerzel_identifier = text_to_kuerzel.get(kuerzel_part)
+        if kuerzel_identifier and kuerzel_identifier != identifier:
+            return None
+        return identifier
 
     def _group_blocks_by_markers(self, markers: List[Dict[str, Any]], block_id_to_block_map: Dict[int, Dict[str, Any]], grouped_blocks: defaultdict):
         """Group blocks based on marker positions."""
