@@ -217,3 +217,14 @@ def test_group_blocks_splits_between_consecutive_markers(grouper):
     assert [b["blockId"] for b in grouped["A"]] == ["1", "2"]
     assert [b["blockId"] for b in grouped["B"]] == ["3", "4"]
     assert "_UNGROUPED_" not in grouped  # nothing precedes the first marker
+
+
+def test_bare_verbund_heading_belongs_to_the_zielobjekt_that_carries_the_verbund_name(grouper):
+    """Review finding: with the Verbund listed as a Zielobjekt, its bare heading had two
+    candidates and every process-layer block below it went to _UNGROUPED_."""
+    blocks = [_text_block(5, "Musterverbund"), _text_block(6, "ISMS.1.A1 Sicherheitsmanagement")]
+    system_map = {
+        "zielobjekte": [{"kuerzel": "IV-01", "name": "Musterverbund"}, {"kuerzel": "SRV-01", "name": "Fileserver"}],
+        "informationsverbund_name": "Musterverbund",
+    }
+    assert grouper._find_zielobjekt_markers(blocks, system_map) == [{"kuerzel": "IV-01", "block_id": 5}]

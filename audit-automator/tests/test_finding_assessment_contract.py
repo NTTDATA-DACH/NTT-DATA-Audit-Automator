@@ -76,9 +76,23 @@ def test_prompts_align_rule_4b_more_than_seven_and_assessment_separation():
     summary = config["stages"]["Chapter-3"]["generic_summary"]["prompt"]
     ag_group = config["stages"]["Finalize-Report"]["duplikate"]["ag_zusammenfassung"]
 
-    assert "mehr als sieben gleichgerichtete Empfehlungen, die ein strukturelles Problem erkennen lassen, ergeben ein 'AG'" in system
-    assert "bis einschließlich sieben gleichgerichteter Punkte auf 'E' zu senken" in checker
-    assert "mehr als sieben gleichgerichteten Empfehlungen" in checker
+    split = config["stages"]["Finalize-Report"]["duplikate"]["ag_aufteilung"]
+    # Many small defects make a deviation: the count decides, in a finding and across sections.
+    assert "Viele kleine Mängel ergeben eine Abweichung" in system
+    assert "Bis zu sieben Punkte bleiben ein 'E'; mehr als sieben Punkte, die ein strukturelles Problem erkennen lassen, sind zusammen ein 'AG'" in system
+    assert "fasst die Abschlussstufe mehr als sieben gleichgerichtete Empfehlungen zu einem 'AG' zusammen" in system
+    assert "Bis zu sieben kleine Mängel in einer Feststellung bleiben 'E', mehr als sieben" in checker
+    # Grundsatz 4b holds for what matters only: the defect keeps requirements from being selected,
+    # checked, implemented or planned. Neither the number of Zielobjekte nor their protection
+    # need makes a documentation defect a deviation.
+    wesentlich = "Anforderungen nicht ausgewählt, nicht geprüft, nicht umgesetzt oder nicht eingeplant werden"
+    assert "sind nur dann für sich ein 'AG', wenn sie wesentlich sind" in system and wesentlich in system
+    assert "auch wenn sie einzeln klein wirken" not in system and "wenn sie systematisch auftreten" not in system
+    small = "auch wenn er mehrere Zielobjekte oder Zielobjekte mit hohem Schutzbedarf betrifft"
+    assert "Kleines ist ein 'E', auch wenn es mehrere Zielobjekte oder Zielobjekte mit hohem Schutzbedarf betrifft" in system
+    assert small in checker and small in split and wesentlich in split
+    assert "Derselbe Fehler an mehreren Zielobjekten ist ein Teilbefund" in split
+    assert "Fasse verschiedene Fehler nicht unter einem Oberbegriff zusammen" in split
     assert "mehr als sieben Empfehlungen ('E', also mindestens acht)" in ag_group
     assert "Wenn das Schema in 'finding' das Feld 'assessment' unterstützt" in system
     assert "Wiederhole niemals wörtliche Sätze, detaillierte Mängelbeschreibungen" in summary

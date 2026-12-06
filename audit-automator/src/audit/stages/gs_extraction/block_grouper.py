@@ -130,11 +130,15 @@ class BlockGrouper:
                 if n_norm and identifier not in names_by_norm[n_norm]:
                     names_by_norm[n_norm].append(identifier)
 
+        # The Verbund name is a marker of its own only when no Zielobjekt carries it. Where the
+        # map lists the Verbund as a Zielobjekt with a Kürzel, the heading belongs to that
+        # Kürzel; a second candidate would make the bare heading ambiguous and send every
+        # process-layer block below it to _UNGROUPED_.
         verbund_name = (system_map.get("informationsverbund_name") or "").strip()
-        if verbund_name:
+        v_norm = normalize_key(verbund_name) if verbund_name else ""
+        if verbund_name and not names_by_norm.get(v_norm):
             exact_lookup.setdefault(verbund_name, verbund_name)
-            v_norm = normalize_key(verbund_name)
-            if v_norm and verbund_name not in names_by_norm[v_norm]:
+            if v_norm:
                 names_by_norm[v_norm].append(verbund_name)
 
         markers = []

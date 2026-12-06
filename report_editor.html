@@ -487,15 +487,36 @@
             syncFindingReferencesMetadata(reportData.bsiAuditReport);
         }
 
+        function knownFindingIds() {
+            const known = new Set();
+            if (!reportData) return known;
+            Object.keys(CATEGORY_TABLES).forEach(category => {
+                (findingsRows(category) || []).forEach(row => {
+                    const m = String(row['Nummer'] || '').trim().match(/^(AG|AS|E)-0*(\d+)$/);
+                    if (m) known.add(`${m[1]}-${m[2]}`);
+                });
+            });
+            return known;
+        }
+
+        // A "[AG-1]" prefix and a "Kapitel 7.2 (...)" clause always name findings. A loose
+        // "siehe E-02" is a reference only when 7.2 holds that number; otherwise it is customer
+        // text ("siehe E-02 im Gebäudeplan"), as in report_references.py.
         function extractFindingIdsFromText(text) {
             const source = String(text || '');
-            const clauseRe = /^\s*\[((?:AG|AS|E)-\d+)\]|(?:\b(?:Abweichungen|Empfehlungen):\s*siehe\s+Kapitel\s+7(?:\.2)?\s*\(([^)]*)\))|(?:\bsiehe\s+Kapitel\s+7(?:\.2)?\s*\(([^)]*)\))|(?:\b(?:siehe|vgl\.?)\s+((?:(?:AG|AS|E)-\d+(?:\s*(?:,|und|sowie|\/)\s*)?)+))/gi;
+            const clauseRe = /^\s*\[((?:AG|AS|E)-\d+)\]|(?:\b(?:Abweichungen|Empfehlungen):\s*siehe\s+Kapitel\s+7(?:\.2)?\s*\(([^)]*)\))|(?:\bsiehe\s+Kapitel\s+7(?:\.2)?\s*\(([^)]*)\))|(?:\b(?:siehe|vgl\.?)\s+((?:(?:AG|AS|E)-\d+(?![A-Za-z0-9_-])(?:\s*(?:,|und|sowie|\/)\s*)?)+))/gi;
+            const known = knownFindingIds();
+            const canonical = id => id.replace(/-0*(\d+)$/, '-$1');
             const found = [];
             let match;
             while ((match = clauseRe.exec(source)) !== null) {
+                const loose = match[4] !== undefined;
                 const seg = match[1] || match[2] || match[3] || match[4] || '';
                 const ids = seg.match(/(?<![A-Za-z0-9_-])(?:AG|AS|E)-\d+(?![A-Za-z0-9_-])/g) || [];
-                ids.forEach(id => { if (!found.includes(id)) found.push(id); });
+                ids.forEach(id => {
+                    if (loose && !known.has(canonical(id))) return;
+                    if (!found.includes(id)) found.push(id);
+                });
             }
             return found;
         }
@@ -1085,6 +1106,18 @@
                 decision.wirkung.forEach(w => { const li = document.createElement('li'); li.textContent = w; ul.appendChild(li); });
                 div.appendChild(ul);
             }
+            if (decision.art === 'ag_aufteilung' && Array.isArray(decision.teilbefunde) && decision.teilbefunde.length) {
+                const title = document.createElement('div');
+                title.textContent = `Teilbefunde (${decision.teilbefunde.length}):`;
+                div.appendChild(title);
+                const ol = document.createElement('ol');
+                decision.teilbefunde.forEach(t => {
+                    const li = document.createElement('li');
+                    li.textContent = `${t.beschreibung || ''} Korrektur: ${t.korrektur || ''}`;
+                    ol.appendChild(li);
+                });
+                div.appendChild(ol);
+            }
             return div;
         }
 
@@ -1181,8 +1214,14 @@
             if (ref) {
                 const note = document.createElement('div');
                 note.className = 'finalizer-note';
-                note.textContent = `Finalizer: Nummer ${ref.final_id} vergeben (Zuordnung ${ref.match}${ref.finding !== ref.final_id ? `, vorher ${ref.finding}` : ''}) `;
-                note.appendChild(idLinks([ref.final_id]));
+                // Two log shapes: a legacy '[AG] text' item names the row it was matched to
+                // (finding, final_id); an item with structured references lists final_ids.
+                const finalIds = Array.isArray(ref.final_ids) && ref.final_ids.length
+                    ? ref.final_ids : (ref.final_id ? [ref.final_id] : []);
+                const before = ref.finding && !finalIds.includes(ref.finding) ? `, vorher ${ref.finding}` : '';
+                const answer = ref.answer ? `; Antwort der Prüffrage angepasst: ${ref.answer}` : '';
+                note.textContent = `Finalizer: ${finalIds.length > 1 ? 'Nummern' : 'Nummer'} ${finalIds.join(', ') || '–'} vergeben (Zuordnung ${ref.match}${before}${answer}) `;
+                note.appendChild(idLinks(finalIds));
                 return note;
             }
             if ((finalizeLog.chapter_unmatched || []).includes(itemPath)) {
@@ -1383,7 +1422,11 @@
         }
 
         function removeDeletedFindingReference(node, deletedId) {
-            const singleIdRe = new RegExp(`(^|[^A-Za-z0-9_-])${deletedId}(?![0-9A-Za-z_-])`, 'g');
+            // Two expressions on purpose: a global one keeps lastIndex between test() calls, so
+            // every second row with the same Status would be skipped.
+            const singleIdSource = `(^|[^A-Za-z0-9_-])${deletedId}(?![0-9A-Za-z_-])`;
+            const hasId = text => new RegExp(singleIdSource).test(text);
+            const singleIdRe = new RegExp(singleIdSource, 'g');
             const stripClauseId = (text, isSummary) => {
                 let updated = refreshReferenceWording(
                     text,
@@ -1391,7 +1434,8 @@
                     isSummary
                 );
                 updated = updated.replace(
-                    new RegExp(`\\s*(?:,\\s*)?(?:siehe|vgl\\.?)\\s+(?:Kapitel\\s+7(?:\\.2)?\\s*\\(?\\s*)?${deletedId}\\)?\\.?`, 'gi'),
+                    // The boundary keeps 'E-128' intact when 'E-12' is deleted.
+                    new RegExp(`\\s*(?:,\\s*)?(?:siehe|vgl\\.?)\\s+(?:Kapitel\\s+7(?:\\.2)?\\s*\\(?\\s*)?${deletedId}(?![0-9A-Za-z_-])\\)?\\.?`, 'gi'),
                     ''
                 );
                 return updated.trim();
@@ -1411,10 +1455,10 @@
                 if (typeof obj.gesamteinschaetzung === 'string') {
                     obj.gesamteinschaetzung = stripClauseId(obj.gesamteinschaetzung, true);
                 }
-                if (typeof obj.Status === 'string' && singleIdRe.test(obj.Status)) {
+                if (typeof obj.Status === 'string' && hasId(obj.Status)) {
                     obj.Status = stripClauseId(obj.Status, true) || 'Offen';
                 }
-                if (typeof obj.abweichungen === 'string' && singleIdRe.test(obj.abweichungen)) {
+                if (typeof obj.abweichungen === 'string' && hasId(obj.abweichungen)) {
                     obj.abweichungen = obj.abweichungen.replace(singleIdRe, '$1').replace(/\s*,\s*,/g, ',').replace(/^[\s,]+|[\s,]+$/g, '');
                 }
                 Object.keys(obj).forEach(key => {

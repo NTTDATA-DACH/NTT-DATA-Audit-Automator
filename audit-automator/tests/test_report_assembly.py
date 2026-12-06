@@ -208,7 +208,8 @@ def test_assembly_binds_summary_and_section_references_and_validates(audit_type,
                         "finding": {
                             "category": "AG",
                             "description": "Die Prüfung enthält veraltete Datumsangaben.",
-                            "assessment": "Die Umsetzungsstände sind nachvollziehbar dokumentiert.",
+                            # Trailing newline as models return it: must not fail the wording check.
+                            "assessment": "Die Umsetzungsstände sind nachvollziehbar dokumentiert.\n",
                         },
                     },
                     "ergebnisItGrundschutzCheck": {
@@ -269,6 +270,9 @@ def test_assembly_binds_summary_and_section_references_and_validates(audit_type,
         assert "Umsetzungsstände sind nachvollziehbar" in item["findingText"]
         assert "veraltete Datumsangaben" not in item["findingText"]
         assert item["findingReferences"] == ["AG-01"]
+        assert item["findingText"] == (
+            "Die Umsetzungsstände sind nachvollziehbar dokumentiert. Abweichungen: siehe Kapitel 7.2 (AG-01)."
+        )
 
         # Summary Vota receive scoped Chapter 7 IDs deterministically!
         sum_363 = saved["bsiAuditReport"]["dokumentenpruefung"]["itGrundschutzCheckA4"]["ergebnisItGrundschutzCheck"]["content"][0]

@@ -142,6 +142,12 @@ select task in "${tasks[@]}"; do
       if [[ -n "$report_path" ]]; then
           main_arg="--finalize-report,${report_path}"
       fi
+      # The stage splits small Teilbefunde off collective AGs as recommendations. Answer 'y'
+      # to see the splits as proposals in the finalize log first, without changing the report.
+      read -p "   Only propose the splits of collective AGs instead of carrying them out? [y/N]: " split_choice
+      if [[ "$split_choice" =~ ^[Yy]$ ]]; then
+          force_arg=",--propose-ag-split"
+      fi
       break
       ;;
     "Quit")
@@ -155,7 +161,7 @@ select task in "${tasks[@]}"; do
 done
 
 # The --args flag on gcloud run jobs execute wants a single comma-separated string.
-# We build it by concatenating the main argument and the optional force flag.
+# We build it by concatenating the main argument and the optional flag (--force or --propose-ag-split).
 FULL_TASK_ARGS="${main_arg}${force_arg}"
 
 # --- Final gcloud Execution ---

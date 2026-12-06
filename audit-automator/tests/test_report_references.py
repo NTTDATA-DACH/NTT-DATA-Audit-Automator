@@ -129,10 +129,32 @@ def test_multiple_findings_in_one_section_collapse_without_repeating_fallback_as
 
 @pytest.mark.parametrize("invalid", ["AG-99", "AS-01", "E-01"])
 def test_missing_or_wrong_category_references_fail(invalid):
+    """A 'Kapitel 7.2 (...)' clause is written by the pipeline, so its IDs must exist."""
     data = report()
-    section(data)["content"] = [{"type": "finding", "findingText": f"Siehe {invalid}."}]
+    section(data)["content"] = [{"type": "finding", "findingText": f"Bewertung. Siehe Kapitel 7.2 ({invalid})."}]
     with pytest.raises(ValueError, match="Missing Chapter 7 ID"):
         validate_report_references(data)
+
+
+@pytest.mark.parametrize("text", [
+    "Die Vorgaben stehen in der Richtlinie (siehe E-Mail-Richtlinie, Kap. 3).",
+    "Abgestimmt mit der Arbeitsgruppe, vgl. AG-ISMS.",
+    "Im Serverraum (siehe E-02 im Gebäudeplan) fehlt der Melder.",
+    "Betroffen ist Raum E-02a, siehe AS-400.",
+    "Empfehlungen: E-Learning für alle Mitarbeiter einführen.",
+    "[E-Mail vom 03.05.] Der ISB hat die Freigabe bestätigt.",
+])
+def test_ordinary_text_that_reads_like_a_reference_is_a_warning_at_most(text):
+    """Review finding: German prose and customer identifiers after 'siehe'/'vgl.' aborted the run."""
+    data = report()
+    section(data)["content"] = [{"type": "finding", "findingText": text}]
+    data["bsiAuditReport"]["gesamtvotum"]["gesamteinschaetzung"] = text
+    rows = data["bsiAuditReport"]["anhang"]["abweichungenUndEmpfehlungen"]["geringfuegigeAbweichungen"]["table"]["rows"]
+    rows[0]["Status"] = "Offen, siehe E-Mail des ISB vom 03.02.2026"
+    centralize_findings(data)
+    warnings = validate_report_references(data)
+    assert section(data)["content"][0]["findingText"] == text
+    assert all("Missing Chapter 7 ID" in warning for warning in warnings)
 
 
 def test_duplicate_ids_including_zero_padding_fail():
@@ -173,7 +195,11 @@ def test_unresolved_legacy_finding_fails_instead_of_inventing_id():
         centralize_findings(data)
 
 
-@pytest.mark.parametrize("text", ["Siehe AG-missing.", "[E-invalid] Empfehlung", "Siehe AS-1x."])
+@pytest.mark.parametrize("text", [
+    "Abweichungen: siehe Kapitel 7.2 (AG-missing).",
+    "[E-invalid] Empfehlung",
+    "Bewertung. Siehe Kapitel 7.2 (AG-01, AS-1x).",
+])
 def test_malformed_reference_tokens_fail(text):
     data = report()
     section(data)["content"] = [{"type": "finding", "findingText": text}]
@@ -185,4 +211,94 @@ def test_chapter_seven_status_references_are_validated_too():
     data = report()
     data["bsiAuditReport"]["anhang"]["abweichungenUndEmpfehlungen"]["geringfuegigeAbweichungen"]["table"]["rows"][0]["Status"] = "Geschlossen, siehe AG-99"
     with pytest.raises(ValueError, match="Missing Chapter 7 ID"):
+        validate_report_references(data)
+
+
+def test_free_status_text_with_an_unknown_id_is_only_a_warning():
+    data = report()
+    row = data["bsiAuditReport"]["anhang"]["abweichungenUndEmpfehlungen"]["geringfuegigeAbweichungen"]["table"]["rows"][0]
+    row["Status"] = "Offen, Nachweis in Raum E-02 (siehe AS-400)"
+    assert any("AS-400" in warning for warning in validate_report_references(data))
+
+
+def test_votum_copying_a_sentence_of_a_later_finding_keeps_consistent_references():
+    """Review finding: the inline replacement changed the order of the references and the
+    exact-text comparison then reported 'Inconsistent reference categories'."""
+    data = report()
+    second = "Die Firewall FW-01 fehlt im bereinigten Netzplan vollständig und ist nachzutragen."
+    rows = data["bsiAuditReport"]["anhang"]["abweichungenUndEmpfehlungen"]["geringfuegigeAbweichungen"]["table"]["rows"]
+    rows.append({"Nummer": "AG-02", "Beschreibung der Abweichung": f"Kurzer Vorspann. {second}", "Quelle (Kapitel)": "3.3.2"})
+    votum = {
+        "type": "prose",
+        "text": f"Die Strukturanalyse liegt vor. {second} Abweichungen: siehe Kapitel 7.2 (AG-01, AG-02).",
+        "findingReferences": ["AG-01", "AG-02"],
+    }
+    data["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]["ergebnisDerStrukturanalyse"]["content"] = [votum]
+    centralize_findings(data)
+    validate_report_references(data)
+    assert second not in votum["text"] and "siehe Kapitel 7.2 (AG-02)" in votum["text"]
+    assert sorted(votum["findingReferences"]) == ["AG-01", "AG-02"]
+
+
+def test_copied_detail_is_replaced_whatever_its_punctuation():
+    """Review finding: the check compared words, the repair exact punctuation, so a copy that
+    ended in a comma instead of a full stop was rejected without a way out."""
+    data = report()
+    rows = data["bsiAuditReport"]["anhang"]["abweichungenUndEmpfehlungen"]["geringfuegigeAbweichungen"]["table"]["rows"]
+    rows[0]["Beschreibung der Abweichung"] = "Die Firewall FW-01 fehlt im bereinigten Netzplan vollständig. Sie ist nachzutragen."
+    data["bsiAuditReport"]["gesamtvotum"]["gesamteinschaetzung"] = (
+        "Gesamtbild: die  Firewall FW-01 fehlt im bereinigten Netzplan vollständig, die übrigen Systeme sind erfasst."
+    )
+    section(data)["content"] = [{"type": "finding", "findingText": "Hinweis: Die Firewall FW-01 fehlt im bereinigten Netzplan vollständig!"}]
+    centralize_findings(data)
+    validate_report_references(data)
+    assert data["bsiAuditReport"]["gesamtvotum"]["gesamteinschaetzung"] == (
+        "Gesamtbild: siehe Kapitel 7.2 (AG-01), die übrigen Systeme sind erfasst."
+    )
+    assert section(data)["content"][0]["findingText"] == "Hinweis: siehe Kapitel 7.2 (AG-01)!"
+
+
+def test_the_auditors_own_chapter_5_fields_may_repeat_what_went_into_chapter_7():
+    """Review finding: the editor builds the 7.2 row from the auditor's text in 5.5.2, so the
+    same wording under 'Auditfeststellung im Detail' is no defect of the report."""
+    data = report()
+    anforderung = data["bsiAuditReport"]["vorOrtAudit"]["verifikationDesITGrundschutzChecks"]["einzelergebnisse"]["bausteinPruefungen"][0]["anforderungen"][0]
+    anforderung.update({"auditfeststellung": DETAIL, "abweichungen": "AG-01, vor Ort in Raum E-02 geprüft"})
+    centralize_findings(data)
+    warnings = validate_report_references(data)
+    assert anforderung["auditfeststellung"] == DETAIL
+    assert any("E-02" in warning for warning in warnings)
+
+
+def test_assessment_whitespace_and_reference_order_do_not_fail_the_wording_check():
+    data = report()
+    data["bsiAuditReport"]["anhang"]["abweichungenUndEmpfehlungen"]["empfehlungen"]["table"]["rows"] = [
+        {"Nummer": "E-01", "Beschreibung der Empfehlung": "Kürzel vereinheitlichen.", "Quelle (Kapitel)": "3.5"},
+    ]
+    section(data)["content"] = [{
+        "type": "finding",
+        "findingText": "Der Netzplan liegt vor.\n Abweichungen: siehe Kapitel 7.2 (AG-01). Empfehlungen: siehe Kapitel 7.2 (E-01).",
+        "findingReferences": ["E-01", "AG-01"],
+    }]
+    validate_report_references(data)
+    section(data)["content"][0]["findingText"] = "Der Netzplan liegt vor. Empfehlungen: siehe Kapitel 7.2 (AG-01)."
+    section(data)["content"][0]["findingReferences"] = ["AG-01"]
+    with pytest.raises(ValueError, match="Inconsistent reference categories"):
+        validate_report_references(data)
+
+
+def test_numbers_of_the_previous_audit_are_kept_as_the_scan_read_them():
+    """Review finding: 'AG 3' or 'AG-2024-03' from the previous report stopped assembly and finalize."""
+    data = report()
+    rows = data["bsiAuditReport"]["anhang"]["abweichungenUndEmpfehlungen"]["geringfuegigeAbweichungen"]["table"]["rows"]
+    rows.extend([
+        {"Nummer": "AG 3", "Beschreibung der Abweichung": "Alte Abweichung drei.", "Quelle (Kapitel)": "Previous Audit (3.2)"},
+        {"Nummer": "AG-2024-03", "Beschreibung der Abweichung": "Alte Abweichung vier.", "Quelle (Kapitel)": "Previous Audit (3.3)"},
+    ])
+    warnings = validate_report_references(data)
+    assert sum("Invalid Chapter 7 ID" in warning for warning in warnings) == 2
+    # Before the finalizer has run, a row of the current audit may still lack its number.
+    rows.append({"Nummer": "", "Beschreibung der Abweichung": "Neu ohne Nummer.", "Quelle (Kapitel)": "5.5.2"})
+    assert any("''" in warning for warning in validate_report_references(data, final=False))
+    with pytest.raises(ValueError, match="Invalid Chapter 7 ID"):
         validate_report_references(data)

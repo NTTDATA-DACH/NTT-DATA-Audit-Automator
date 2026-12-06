@@ -363,3 +363,44 @@ def test_requirement_fields_win_and_massnahme_fields_never_leak_onto_blank_contr
     assert (a2["id"], a2["zielobjekt_kuerzel"], a2["umsetzungsstatus"]) == ("SYS.1.2.3.A2", "S-007", "Nein")
     assert [z["kuerzel"] for z in parsed["zielobjekte"]] == ["S-007"]
 
+
+def test_unlabelled_row_and_a_second_pruef_label_do_not_close_the_requirement():
+    """Review finding: a row without a label and two different labels containing 'prüf' each
+    closed the field block, dropping status, explanation and check date."""
+    rows = [
+        ["Datum:", "07.10.2026"],
+        ["S-007", None, None, "Sprungserver"],
+        [None, "SYS.1.2.3", "Windows Server"],
+        [None, "SYS.1.2.3.A1", None, "Planung von Windows Server"],
+        [None, "Geprüft durch:", "M. Muster"],
+        [None, "Letzte Prüfung:", "01.02.2026"],
+        [None, "Umsetzungsstatus:", "Ja"],
+        [None, "Verantwortlich", "IT-Betrieb"],
+        [None, "Umsetzungserläuterung:", "Planung liegt vor."],
+        [None, "SYS.1.2.3.A2", None, "Planung der Windows-Server-Nutzung"],
+        [None, "Umsetzungsstatus:", "teilweise"],
+        [None, "Verantwortlich", "IT-Betrieb"],
+        [None, "Umsetzungserläuterung:", "In Arbeit."],
+        [None, "Letzte Prüfung:", "01.03.2026"],
+    ]
+    a1, a2 = parse_rows(rows)["anforderungen"]
+    assert (a1["umsetzungsstatus"], a1["umsetzungserlaeuterung"], a1["datumLetztePruefung"]) == (
+        "Ja", "Planung liegt vor.", "2026-02-01"
+    )
+    assert (a2["umsetzungsstatus"], a2["umsetzungserlaeuterung"], a2["datumLetztePruefung"]) == (
+        "teilweise", "In Arbeit.", "2026-03-01"
+    )
+
+
+def test_massnahme_without_a_header_is_still_cut_off_at_the_repeated_label():
+    rows = [
+        ["S-007", None, None, "Sprungserver"],
+        [None, "SYS.1.2.3.A1", None, "Planung von Windows Server"],
+        [None, "Umsetzungsstatus:", "Ja"],
+        [None, "Umsetzungserläuterung:", "Planung liegt vor."],
+        [None, None, "Härtungsrichtlinie", "Windows Server"],   # attached measure, no label
+        [None, "Umsetzungsstatus:", "nicht umgesetzt"],
+        [None, "Umsetzungserläuterung:", "Richtlinie im Entwurf."],
+    ]
+    (a1,) = parse_rows(rows)["anforderungen"]
+    assert (a1["umsetzungsstatus"], a1["umsetzungserlaeuterung"]) == ("Ja", "Planung liegt vor.")

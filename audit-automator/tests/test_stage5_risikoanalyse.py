@@ -378,12 +378,12 @@ def test_a_measure_for_the_whole_verbund_is_checked_on_every_zielobjekt_that_car
     # Only the open server goes to the A.6 check, with its Zielobjekt.
     q4 = [r for r in ai.requests if r["log"] == "5.6.1-Q4"]
     assert len(q4) == 1 and "SVR-02" in q4[0]["prompt"] and "SVR-01" not in q4[0]["prompt"]
-    # 5.6.2 shows one labeled block per Zielobjekt and the aggregated verdict.
+    # 5.6.2 names every Zielobjekt with its status (same status and explanation: one block)
+    # and the aggregated verdict.
     assert rows[0]["bewertung"] == "Teilweise umgesetzt"
     assert rows[0]["dokuAntragsteller"] == (
-        "Zielobjekt SVR-01 — Umsetzungsstatus: Ja\n\nx\n\n"
-        "Zielobjekt SVR-02 — Umsetzungsstatus: teilweise\n\nNur Backups.\n\n"
-        "Zielobjekt SVR-03 — Umsetzungsstatus: Ja\n\nx"
+        "Zielobjekte SVR-01, SVR-03 — Umsetzungsstatus: Ja\n\nx\n\n"
+        "Zielobjekt SVR-02 — Umsetzungsstatus: teilweise\n\nNur Backups."
     )
 
 
@@ -407,3 +407,20 @@ def test_wording_matches_on_different_requirements_stay_unmatched(catalog):
     ])
     _, rows = _run(runner, _chapter_4(("Verschlüsselung", "Mail-Gateway")), extracted)
     assert rows[0]["bewertung"] == ""
+
+
+def test_a_measure_on_many_zielobjekte_keeps_every_zielobjekt_and_status_in_the_cell(catalog):
+    """Review finding: with five or more Zielobjekte the cell was cut inside the first headers,
+    so the statuses and most Zielobjekte were missing."""
+    runner = _runner(catalog)
+    extracted = dict(
+        _entry("RA.1.A3", f"SVR-{n:02d}", "teilweise" if n == 8 else "Ja", titel="Härtung",
+               erlaeuterung=f"Härtung nach Richtlinie, Nachweis {n}: " + "y" * 200)
+        for n in range(1, 11)
+    )
+    _, rows = _run(runner, _chapter_4(("Härtung", "Gesamt")), extracted)
+    cell = rows[0]["dokuAntragsteller"]
+    for n in range(1, 11):
+        status = "teilweise" if n == 8 else "Ja"
+        assert f"Zielobjekt SVR-{n:02d} — Umsetzungsstatus: {status}" in cell
+    assert "…" not in cell.split("Umsetzungsstatus")[0]
