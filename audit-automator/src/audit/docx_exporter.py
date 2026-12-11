@@ -136,6 +136,8 @@ def render_report_docx_bytes(
     _populate_all_tables(body, root_data)
     if strip_ausfuellhilfe:
         _strip_ausfuellhilfe_appendix(body)
+    _clear_remaining_placeholders(doc_root)
+    _sanitize_cloned_ids(doc_root)
 
     raw_entries["word/document.xml"] = _serialize_xml(doc_root)
     if "word/settings.xml" in raw_entries:
@@ -164,6 +166,7 @@ def generate_redline_docx(
     assert old_body is not None and new_body is not None
 
     stats = _apply_body_redline(old_body, new_body, author=author, timestamp=timestamp)
+    _sanitize_cloned_ids(new_doc)
     new_entries["word/document.xml"] = _serialize_xml(new_doc)
     if "word/settings.xml" in new_entries:
         new_entries["word/settings.xml"] = _enable_track_revisions(new_entries["word/settings.xml"])
@@ -288,13 +291,15 @@ def _populate_all_tables(body: ET.Element, root_data: Dict[str, Any]) -> None:
         ["Datum", "Version", "Verfasser", "Bemerkungen"],
     )
 
-    # 1.2 & 1.3 Vertical card tables (TBL #1..#6)
+    # 1.2 & 1.3 Vertical card tables (TBL #1..#6) — collect references now, clone extra cards at the end
     _fill_card_table(tables[1], _first_row(allg, "auditierteInstitution", "kontaktinformationenAntragsteller"))
     _fill_card_table(tables[2], _first_row(allg, "auditierteInstitution", "ansprechpartnerZertifizierung"))
-    _fill_card_table(tables[3], _first_row(allg, "auditteam", "auditteamleiter"))
-    _fill_card_table(tables[4], _first_row(allg, "auditteam", "auditor"))
-    _fill_card_table(tables[5], _first_row(allg, "auditteam", "fachexperte"))
-    _fill_card_table(tables[6], _first_row(allg, "auditteam", "berater"))
+    card_table_specs = [
+        (tables[3], _all_rows(allg, "auditteam", "auditteamleiter")),
+        (tables[4], _all_rows(allg, "auditteam", "auditor")),
+        (tables[5], _all_rows(allg, "auditteam", "fachexperte")),
+        (tables[6], _all_rows(allg, "auditteam", "berater")),
+    ]
 
     # 1.6 Auditprojektierung (TBL #7 + #8), 1.7 Absprachen (TBL #9), 1.8 Formale Grundlagen (TBL #10)
     _fill_keyed_two_col_or_phase_table(
@@ -317,7 +322,7 @@ def _populate_all_tables(body: ET.Element, root_data: Dict[str, Any]) -> None:
     )
 
     # Chapter 2 Voraudit (TBL #11)
-    _fill_question_section_table(tables[11], root_data.get("voraudit") or {})
+    _fill_question_section_table(tables[11], root_data.get("voraudit") or {}, skip_after_first_false=True)
 
     # Chapter 3 Dokumentenprüfung (TBL #12..#43)
     sa = doku.get("strukturanalyseA1") or {}
@@ -327,6 +332,7 @@ def _populate_all_tables(body: ET.Element, root_data: Dict[str, Any]) -> None:
     ra = doku.get("risikoanalyseA5") or {}
     rp = doku.get("realisierungsplanA6") or {}
 
+    ch3_skip_tables = {15, 37, 41}
     ch3_question_tables = [
         (12, doku.get("aktualitaetDerReferenzdokumente")),
         (13, doku.get("sicherheitsleitlinieUndRichtlinienInA0")),
@@ -361,7 +367,7 @@ def _populate_all_tables(body: ET.Element, root_data: Dict[str, Any]) -> None:
     ]
     for idx, sec in ch3_question_tables:
         if isinstance(sec, dict):
-            _fill_question_section_table(tables[idx], sec)
+            _fill_question_section_table(tables[idx], sec, skip_after_first_false=(idx in ch3_skip_tables))
 
     # 3.3.8 Stichproben Strukturanalyse (TBL #21) & 3.4.7 Stichproben Schutzbedarf (TBL #31)
     _fill_sample_table(
@@ -408,11 +414,13 @@ def _populate_all_tables(body: ET.Element, root_data: Dict[str, Any]) -> None:
 
     # Chapter 5.1–5.5.1, 5.5.3, 5.6.1, 5.6.3, Chapter 6, Chapter 7.1 & 7.2
     _fill_question_section_table(tables[49], voa.get("wirksamkeitSicherheitsmanagementsystem") or {})
-    _fill_question_section_table(tables[50], voa.get("aenderungenAmInformationsverbund") or {})
-    _fill_question_section_table(tables[51], voa.get("behebungAbweichungen") or {})
+    _fill_question_section_table(tables[50], voa.get("aenderungenAmInformationsverbund") or {}, skip_after_first_false=True)
+    _fill_question_section_table(tables[51], voa.get("behebungAbweichungen") or {}, skip_after_first_false=True)
 
     s54 = voa.get("einhaltungAuflagen") or {}
     _fill_question_section_table(tables[52], s54)
+    q54_first = next((i for i in (s54.get("content") or []) if isinstance(i, dict) and i.get("type") == "question"), None)
+    auflagen_active = bool(q54_first and q54_first.get("answer") is True)
     auflagen_rows = [
         {
             "Nr.": r.get("Nummer") or r.get("Nr.") or "",
@@ -421,16 +429,17 @@ def _populate_all_tables(body: ET.Element, root_data: Dict[str, Any]) -> None:
         }
         for r in (s54.get("table", {}).get("rows") or [])
         if isinstance(r, dict)
-    ]
+    ] if auflagen_active else []
     _fill_grid_table(tables[53], auflagen_rows, ["Nr.", "Beschreibung der Auflage", "Auflage erteilt am"])
-    _fill_question_section_table(tables[54], s54.get("bearbeitungAuflagen") or {})
+    if auflagen_active:
+        _fill_question_section_table(tables[54], s54.get("bearbeitungAuflagen") or {})
 
     s55 = voa.get("verifikationDesITGrundschutzChecks") or {}
     _fill_question_section_table(tables[55], s55.get("zusammenfassung") or {})
     _fill_question_section_table(tables[61], s55.get("ergebnis") or {})
 
     s56 = voa.get("risikoanalyseA5") or {}
-    _fill_question_section_table(tables[62], s56.get("zusammenfassungDerRisikoanalyse") or {})
+    _fill_question_section_table(tables[62], s56.get("zusammenfassungDerRisikoanalyse") or {}, skip_after_first_false=True)
     _fill_question_section_table(tables[68], s56.get("ergebnisDerRisikoanalyse") or {})
 
     # Chapter 6 Gesamtvotum (TBL #69 & #70)
@@ -440,12 +449,15 @@ def _populate_all_tables(body: ET.Element, root_data: Dict[str, Any]) -> None:
         _set_first_sdt_in(tables[70], "erfüllt.")
     elif votum_obj.get("entspricht") is False:
         _set_first_sdt_in(tables[70], "nicht erfüllt.")
+    votum_datum = str(votum_obj.get("datum") or "").strip()
+    if votum_datum:
+        _set_votum_date_in_table_70(tables[70], votum_datum)
 
     # Chapter 7.1 Referenzdokumente (TBL #71) & Chapter 7.2 Abweichungen/Empfehlungen (TBL #72)
     _fill_referenzdokumente_table(tables[71], anh.get("referenzdokumente", {}).get("table", {}).get("rows") or [])
     _fill_findings_table_72(tables[72], anh.get("abweichungenUndEmpfehlungen") or {})
 
-    # Dynamic multi-table blocks in 5.5.2 (TBL #56..#60) and 5.6.2 (TBL #63..#67)
+    # Dynamic multi-table blocks in 5.5.2 (TBL #56..#60), 5.6.2 (TBL #63..#67), and 1.3 cards (TBL #3..#6)
     # Run AFTER fixed table index lookups so cloning/removing tables cannot shift indices!
     _populate_massnahmen_blocks(
         body,
@@ -457,16 +469,53 @@ def _populate_all_tables(body: ET.Element, root_data: Dict[str, Any]) -> None:
         tables[56:61],
         s55.get("einzelergebnisse", {}).get("bausteinPruefungen") or [],
     )
+    for card_tbl, card_rows in reversed(card_table_specs):
+        _fill_card_table_list(body, card_tbl, card_rows)
 
 
 # ---------------------------------------------------------------------- table helpers
 
-def _first_row(parent: Dict[str, Any], *keys: str) -> Dict[str, Any]:
+def _all_rows(parent: Dict[str, Any], *keys: str) -> List[Dict[str, Any]]:
     cur: Any = parent
     for k in keys:
         cur = (cur or {}).get(k) if isinstance(cur, dict) else {}
     rows = (cur or {}).get("table", {}).get("rows") if isinstance(cur, dict) else None
-    return rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
+    return [r for r in (rows or []) if isinstance(r, dict)]
+
+
+def _first_row(parent: Dict[str, Any], *keys: str) -> Dict[str, Any]:
+    rows = _all_rows(parent, *keys)
+    return rows[0] if rows else {}
+
+
+def _fill_card_table_list(body: ET.Element, tbl: ET.Element, rows: List[Dict[str, Any]]) -> None:
+    if not rows:
+        return
+    proto = copy.deepcopy(tbl)
+    _fill_card_table(tbl, rows[0])
+    if len(rows) == 1:
+        return
+    children = list(body)
+    insert_at = children.index(tbl) + 1
+    if insert_at < len(children) and children[insert_at].tag == _qn(W_NS, "p") and _text_of(children[insert_at]).startswith("Tabelle "):
+        insert_at += 1
+    for extra_row in rows[1:]:
+        body.insert(insert_at, ET.Element(_qn(W_NS, "p")))
+        insert_at += 1
+        cloned = copy.deepcopy(proto)
+        _fill_card_table(cloned, extra_row)
+        body.insert(insert_at, cloned)
+        insert_at += 1
+
+
+def _set_votum_date_in_table_70(tbl: ET.Element, datum_text: str) -> None:
+    for p in tbl.findall(".//w:p", NS):
+        txt = _text_of(p)
+        if "___" in txt:
+            for t in p.iter(_qn(W_NS, "t")):
+                if t.text and "___" in t.text:
+                    t.text = f"{datum_text}   {t.text[min(len(t.text) - 1, len(datum_text) + 3):]}"
+                    return
 
 
 def _fill_card_table(tbl: ET.Element, row_data: Dict[str, Any]) -> None:
@@ -591,7 +640,12 @@ def _fill_sample_table(
         tbl.append(tr)
 
 
-def _fill_question_section_table(tbl: ET.Element, section: Dict[str, Any]) -> None:
+def _fill_question_section_table(
+    tbl: ET.Element,
+    section: Dict[str, Any],
+    *,
+    skip_after_first_false: bool = False,
+) -> None:
     content = section.get("content")
     if not isinstance(content, list) or not content:
         return
@@ -606,6 +660,7 @@ def _fill_question_section_table(tbl: ET.Element, section: Dict[str, Any]) -> No
 
     q_cursor = 0
     prose_cursor = 0
+    gated_out = False
     trs = tbl.findall("w:tr", NS)
     # Single-row Votum table (e.g. TBL #24, #32, #35, #38, #40, #42, #61, #68)
     if len(trs) == 1 and not questions:
@@ -621,12 +676,16 @@ def _fill_question_section_table(tbl: ET.Element, section: Dict[str, Any]) -> No
 
         if has_yn and q_cursor < len(questions):
             q_item = questions[q_cursor]
+            pos = q_cursor
             q_cursor += 1
+            ans = None if gated_out else q_item.get("answer")
+            if pos == 0 and skip_after_first_false and ans is False:
+                gated_out = True
             if q_item.get("answerType") == "date":
-                _set_first_sdt_in(tr, str(q_item.get("answer") or ""))
+                _set_first_sdt_in(tr, "" if gated_out else str(ans or ""))
             else:
                 target_cell = cells[1] if len(cells) >= 2 else tr
-                _set_yes_no_cell(target_cell, q_item.get("answer"))
+                _set_yes_no_cell(target_cell, ans)
         elif row_txt.startswith("Feststellung:"):
             _set_first_sdt_in(tr, combined_finding)
         elif row_txt.startswith("Votum"):
@@ -634,11 +693,30 @@ def _fill_question_section_table(tbl: ET.Element, section: Dict[str, Any]) -> No
             prose_cursor += 1
             _set_first_sdt_in(tr, votum_text)
         elif q_cursor < len(questions) and questions[q_cursor].get("answerType") == "date":
-            _set_first_sdt_in(tr, str(questions[q_cursor].get("answer") or ""))
+            _set_first_sdt_in(tr, "" if gated_out else str(questions[q_cursor].get("answer") or ""))
             q_cursor += 1
         elif prose_cursor < len(proses):
             _set_first_sdt_in(tr, str(proses[prose_cursor].get("text") or ""))
             prose_cursor += 1
+
+
+def _remove_table_range_including_trailing_caption(
+    body: ET.Element,
+    template_tables: Sequence[ET.Element],
+) -> int:
+    body_children = list(body)
+    first_pos = body_children.index(template_tables[0])
+    last_pos = body_children.index(template_tables[-1])
+    end_excl = last_pos + 1
+    if (
+        end_excl < len(body_children)
+        and body_children[end_excl].tag == _qn(W_NS, "p")
+        and _text_of(body_children[end_excl]).startswith("Tabelle ")
+    ):
+        end_excl += 1
+    for elem in body_children[first_pos:end_excl]:
+        body.remove(elem)
+    return first_pos
 
 
 def _populate_baustein_blocks(
@@ -649,13 +727,7 @@ def _populate_baustein_blocks(
     if not template_tables:
         return
     proto_tbl = copy.deepcopy(template_tables[0])
-    body_children = list(body)
-    first_pos = body_children.index(template_tables[0])
-
-    # Remove all 5 template Baustein tables and their immediate caption paragraphs between them.
-    last_pos = body_children.index(template_tables[-1])
-    for elem in body_children[first_pos : last_pos + 1]:
-        body.remove(elem)
+    first_pos = _remove_table_range_including_trailing_caption(body, template_tables)
 
     if not pruefungen:
         empty_tbl = copy.deepcopy(proto_tbl)
@@ -721,19 +793,14 @@ def _populate_massnahmen_blocks(
     if not template_tables:
         return
     proto_tbl = copy.deepcopy(template_tables[0])
-    body_children = list(body)
-    first_pos = body_children.index(template_tables[0])
-    last_pos = body_children.index(template_tables[-1])
-    for elem in body_children[first_pos : last_pos + 1]:
-        body.remove(elem)
+    first_pos = _remove_table_range_including_trailing_caption(body, template_tables)
 
     active = [m for m in massnahmen if isinstance(m, dict) and str(m.get("massnahme") or "").strip()]
     if not active:
         body.insert(first_pos, copy.deepcopy(proto_tbl))
         return
 
-    insert_at = first_at = first_pos
-    _ = first_at
+    insert_at = first_pos
     for idx, mp in enumerate(active, start=1):
         tbl = copy.deepcopy(proto_tbl)
         trs = tbl.findall("w:tr", NS)
@@ -776,6 +843,14 @@ def _fill_pruefmethode_and_notes_row(tr: ET.Element, item: Dict[str, Any]) -> No
         _set_sdt_text(text_sdts[1], str(item.get("abweichungen") or "keine"))
 
 
+_CONSOLIDATED_BSI_CODE_FALLBACK = {
+    "A.0": "A.0.1",
+    "A.1": "A.1.1",
+    "A.2": "A.2.1",
+    "A.3": "A.3.1",
+}
+
+
 def _fill_referenzdokumente_table(tbl: ET.Element, rows_data: List[Dict[str, Any]]) -> None:
     if not rows_data:
         return
@@ -799,10 +874,12 @@ def _fill_referenzdokumente_table(tbl: ET.Element, rows_data: List[Dict[str, Any
         raw_nr = str(row.get("Nummer") or "").strip().upper()
         m = _BSI_DOC_ID_RE.search(raw_nr) or _BSI_DOC_ID_RE.search(str(row.get("Dateiname / Verweis") or ""))
         code = m.group(1).upper() if m else raw_nr
-        target_tr = by_code.get(code) if code not in used_codes else None
+        target_code = code if code in by_code else _CONSOLIDATED_BSI_CODE_FALLBACK.get(code, code)
+        target_tr = by_code.get(target_code) if target_code not in used_codes else None
         if target_tr is not None:
-            used_codes.add(code)
-            _populate_refdoc_row(target_tr, row, keep_template_code_and_title=True)
+            used_codes.add(target_code)
+            keep_code = (target_code == code)
+            _populate_refdoc_row(target_tr, row, keep_template_code_and_title=keep_code)
         else:
             overflow.append(row)
 
@@ -862,6 +939,8 @@ _AUSFUELLHILFE_TOC_SNIPPETS = (
     "Versionshistorie des Musters",
     "Ausfüllhilfe für den Auditbericht",
     "Grundlagen für den Auditbericht",
+    "Einzelergebnis Baustein ",
+    "Einzelergebnis zusätzliche Maßnahme ",
 )
 
 
@@ -1019,8 +1098,57 @@ def _text_of(elem: ET.Element) -> str:
     return "".join(t.text or "" for t in elem.iter(_qn(W_NS, "t"))).strip()
 
 
+def _diff_text_of(elem: ET.Element) -> str:
+    """Paragraph/SDT text preserving `<w:br/>` line breaks so multi-line diffs never glue lines."""
+    parts: List[str] = []
+    for node in elem.iter():
+        if node.tag == _qn(W_NS, "t") and node.text:
+            parts.append(node.text)
+        elif node.tag == _qn(W_NS, "br"):
+            parts.append("\n")
+    return "".join(parts).strip()
+
+
 def _norm_label(text: Any) -> str:
     return re.sub(r"[^0-9a-zäöüß]+", " ", str(text or "").casefold()).strip()
+
+
+def _clear_remaining_placeholders(doc_root: ET.Element) -> None:
+    """Clear unpopulated leaf template placeholder SDTs ('Klicken Sie hier...', 'Wählen Sie ein Element aus.')."""
+    for sdt in doc_root.findall(".//w:sdt", NS):
+        if sdt.find(".//w14:checkbox", NS) is not None or sdt.findall(".//w:sdt", NS):
+            continue
+        txt = _text_of(sdt)
+        if txt in PLACEHOLDER_TEXTS or "Klicken Sie hier, um Text einzugeben." in txt or "Wählen Sie ein Element aus." in txt:
+            _set_sdt_text(sdt, "")
+
+
+def _sanitize_cloned_ids(doc_root: ET.Element) -> None:
+    """Assign unique `<w:sdtPr>/<w:id>` and deduplicate `w14:paraId` (< 0x7FFFFFFF) across cloned nodes."""
+    next_sdt_id = 100_001
+    for sdt_pr in doc_root.findall(".//w:sdtPr", NS):
+        id_el = sdt_pr.find("w:id", NS)
+        if id_el is None:
+            id_el = ET.SubElement(sdt_pr, _qn(W_NS, "id"))
+        id_el.set(_qn(W_NS, "val"), str(next_sdt_id))
+        next_sdt_id += 1
+
+    para_id_attr = _qn(W14_NS, "paraId")
+    seen_para_ids = set()
+    next_para = 0x0010_0001
+    for el in doc_root.iter():
+        val = el.attrib.get(para_id_attr)
+        if not val:
+            continue
+        if val in seen_para_ids:
+            while f"{next_para:08X}" in seen_para_ids:
+                next_para += 1
+            fresh = f"{next_para:08X}"
+            el.set(para_id_attr, fresh)
+            seen_para_ids.add(fresh)
+            next_para += 1
+        else:
+            seen_para_ids.add(val)
 
 
 # ---------------------------------------------------------------------- OpenXML Redline Engine
@@ -1038,8 +1166,8 @@ def _apply_body_redline(
     old_paras = _collect_comparable_paragraphs(old_body)
     new_paras = _collect_comparable_paragraphs(new_body)
 
-    old_texts = [_text_of(p) for p in old_paras]
-    new_texts = [_text_of(p) for p in new_paras]
+    old_texts = [_diff_text_of(p) for p in old_paras]
+    new_texts = [_diff_text_of(p) for p in new_paras]
 
     matcher = difflib.SequenceMatcher(a=old_texts, b=new_texts, autojunk=False)
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
@@ -1056,15 +1184,55 @@ def _apply_body_redline(
                 )
             for extra_new in new_paras[j1 + pair_len : j2]:
                 _mark_entire_paragraph_inserted(extra_new, rev_counter, stats, author, timestamp)
+            if (i2 - i1) > pair_len:
+                anchor = new_paras[j2 - 1] if j2 > 0 and (j2 - 1) < len(new_paras) else (new_paras[0] if new_paras else None)
+                _attach_deleted_paragraphs(
+                    old_paras[i1 + pair_len : i2], anchor, new_body, rev_counter, stats, author, timestamp
+                )
         elif tag == "insert":
             for extra_new in new_paras[j1:j2]:
                 _mark_entire_paragraph_inserted(extra_new, rev_counter, stats, author, timestamp)
+        elif tag == "delete":
+            anchor = new_paras[j1 - 1] if j1 > 0 and (j1 - 1) < len(new_paras) else (new_paras[0] if new_paras else None)
+            _attach_deleted_paragraphs(old_paras[i1:i2], anchor, new_body, rev_counter, stats, author, timestamp)
 
     return stats
 
 
+def _attach_deleted_paragraphs(
+    deleted_old_paras: Sequence[ET.Element],
+    anchor_p: Optional[ET.Element],
+    new_body: ET.Element,
+    rev_counter: List[int],
+    stats: Dict[str, int],
+    author: str,
+    timestamp: str,
+) -> None:
+    deleted_lines = [t for t in (_diff_text_of(p) for p in deleted_old_paras) if t]
+    if not deleted_lines:
+        return
+    combined = "\n".join(deleted_lines)
+    if anchor_p is not None and not anchor_p.findall("w:sdt", NS):
+        r_pr = _clean_run_props(anchor_p.find(".//w:r/w:rPr", NS))
+        anchor_p.append(_make_del_element(f"\n{combined}", r_pr, rev_counter, author, timestamp))
+        stats["deletions"] += len(deleted_lines)
+        return
+    del_p = ET.Element(_qn(W_NS, "p"))
+    del_p.append(_make_del_element(combined, None, rev_counter, author, timestamp))
+    sect_pr = new_body.find("w:sectPr", NS)
+    if sect_pr is not None:
+        idx = list(new_body).index(sect_pr)
+        new_body.insert(idx, del_p)
+    else:
+        new_body.append(del_p)
+    stats["deletions"] += len(deleted_lines)
+
+
 def _collect_comparable_paragraphs(body: ET.Element) -> List[ET.Element]:
-    return [p for p in body.iter(_qn(W_NS, "p")) if p.find(".//w14:checkbox", NS) is None]
+    return [
+        p for p in body.iter(_qn(W_NS, "p"))
+        if p.find(".//w14:checkbox", NS) is None and _diff_text_of(p)
+    ]
 
 
 def _rewrite_paragraph_with_word_diff(
@@ -1075,19 +1243,17 @@ def _rewrite_paragraph_with_word_diff(
     author: str,
     timestamp: str,
 ) -> None:
-    old_txt = _text_of(old_p)
-    new_txt = _text_of(new_p)
+    old_txt = _diff_text_of(old_p)
+    new_txt = _diff_text_of(new_p)
     if old_txt == new_txt:
         return
-    # Skip rewriting paragraphs that hold nested structural SDTs if only outer boilerplate matched;
-    # otherwise replace runs in the innermost SDT content or paragraph directly.
     target = new_p
     sdts = new_p.findall("w:sdt", NS)
     if len(sdts) == 1 and sdts[0].find("w:sdtContent", NS) is not None:
         old_sdts = old_p.findall("w:sdt", NS)
         if len(old_sdts) == 1:
-            old_txt = _text_of(old_sdts[0])
-            new_txt = _text_of(sdts[0])
+            old_txt = _diff_text_of(old_sdts[0])
+            new_txt = _diff_text_of(sdts[0])
             if old_txt == new_txt:
                 return
             target = sdts[0].find("w:sdtContent", NS)
@@ -1121,7 +1287,7 @@ def _mark_entire_paragraph_inserted(
     author: str,
     timestamp: str,
 ) -> None:
-    txt = _text_of(p)
+    txt = _diff_text_of(p)
     if not txt or p.findall(".//w:sdt", NS):
         return
     r_pr = _clean_run_props(p.find("w:r/w:rPr", NS))
@@ -1164,17 +1330,28 @@ def _make_del_element(
         _qn(W_NS, "date"): timestamp,
     })
     rev_counter[0] += 1
-    r = ET.SubElement(dele, _qn(W_NS, "r"))
-    if r_pr is not None:
-        r.append(copy.deepcopy(r_pr))
-    dt = ET.SubElement(r, _qn(W_NS, "delText"))
-    if text.startswith(" ") or text.endswith(" ") or "  " in text:
-        dt.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-    dt.text = text
+    lines = str(text or "").split("\n")
+    for idx, line in enumerate(lines):
+        r = ET.SubElement(dele, _qn(W_NS, "r"))
+        if r_pr is not None:
+            r.append(copy.deepcopy(r_pr))
+        if idx > 0:
+            ET.SubElement(r, _qn(W_NS, "br"))
+        dt = ET.SubElement(r, _qn(W_NS, "delText"))
+        if line.startswith(" ") or line.endswith(" ") or "  " in line:
+            dt.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        dt.text = line
     return dele
 
 
 # ---------------------------------------------------------------------- XML / ZIP plumbing
+
+MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+_SETTINGS_TAIL_LOCAL_NAMES = frozenset({
+    "hdrShapeDefaults", "footnotePr", "endnotePr", "compat", "docVars",
+    "rsids", "mathPr", "themeFontLang", "clrSchemeMapping", "docId",
+})
+
 
 def _register_all_namespaces(xml_bytes: bytes) -> None:
     for _, (prefix, uri) in ET.iterparse(io.BytesIO(xml_bytes), events=("start-ns",)):
@@ -1182,15 +1359,39 @@ def _register_all_namespaces(xml_bytes: bytes) -> None:
 
 
 def _serialize_xml(root: ET.Element) -> bytes:
-    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    """Serialize `root` while ensuring `mc:Ignorable` lists only bound `xmlns:*` prefixes."""
+    raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    ignorable_key = _qn(MC_NS, "Ignorable")
+    if ignorable_key in root.attrib:
+        bound = set(re.findall(r"\bxmlns:([A-Za-z0-9_.-]+)=", raw.decode("utf-8", errors="ignore")))
+        kept = [p for p in root.attrib[ignorable_key].split() if p in bound]
+        if kept:
+            root.set(ignorable_key, " ".join(kept))
+        else:
+            del root.attrib[ignorable_key]
+        raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    return raw
+
+
+def _insert_settings_child_in_schema_order(root: ET.Element, elem: ET.Element, *, before_update_fields: bool = False) -> None:
+    tail_names = set(_SETTINGS_TAIL_LOCAL_NAMES)
+    if before_update_fields:
+        tail_names.add("updateFields")
+    for idx, child in enumerate(list(root)):
+        local = child.tag.split("}")[-1]
+        if local in tail_names:
+            root.insert(idx, elem)
+            return
+    root.append(elem)
 
 
 def _enable_update_fields(settings_xml: bytes) -> bytes:
     _register_all_namespaces(settings_xml)
     root = ET.fromstring(settings_xml)
     if root.find("w:updateFields", NS) is None:
-        uf = ET.SubElement(root, _qn(W_NS, "updateFields"))
+        uf = ET.Element(_qn(W_NS, "updateFields"))
         uf.set(_qn(W_NS, "val"), "true")
+        _insert_settings_child_in_schema_order(root, uf)
     return _serialize_xml(root)
 
 
@@ -1198,7 +1399,8 @@ def _enable_track_revisions(settings_xml: bytes) -> bytes:
     _register_all_namespaces(settings_xml)
     root = ET.fromstring(settings_xml)
     if root.find("w:trackRevisions", NS) is None:
-        ET.SubElement(root, _qn(W_NS, "trackRevisions"))
+        tr = ET.Element(_qn(W_NS, "trackRevisions"))
+        _insert_settings_child_in_schema_order(root, tr, before_update_fields=True)
     return _serialize_xml(root)
 
 

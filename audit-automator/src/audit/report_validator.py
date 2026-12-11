@@ -26,9 +26,12 @@ code that every evidence token (IDs, document codes, dates, numbers) stays untou
 Idempotency: `validate_bsi_report` mutates nothing; `enrich_on_site_consistency` writes only into
 blank or cross-reference-stub targets, so running it twice produces the exact same report state.
 """
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date
+import difflib
 import hashlib
+import inspect
 import json
 import logging
 import re
@@ -43,7 +46,9 @@ from src.audit.report_references import (
     extract_prose_reference_ids,
     is_compliance_question,
     is_previous_row,
+    strip_generated_wording,
 )
+from src.constants import INFORMATIONSVERBUND_KUERZEL, VALID_AUDIT_TYPES
 
 _REQUIREMENT_ID_RE = re.compile(r"\b([A-Z]{2,6}(?:\.\d+)+\.A\d+)\b")
 _GERMAN_DATE_RE = re.compile(r"^\s*(\d{2})\.(\d{2})\.(\d{4})\s*$")
@@ -153,7 +158,12 @@ class ValidationReport:
 
 # ---------------------------------------------------------------------- public entry points
 
-def validate_bsi_report(report: Dict[str, Any], *, strict: bool = False) -> ValidationReport:
+def validate_bsi_report(
+    report: Dict[str, Any],
+    *,
+    strict: bool = False,
+    checker_entries: Optional[Iterable[Dict[str, Any]]] = None,
+) -> ValidationReport:
     """Validate `report` against all BSI pre-submission invariants without mutating it."""
     assert isinstance(report, dict) and isinstance(report.get("bsiAuditReport"), dict), (
         "validate_bsi_report requires a dict with root key 'bsiAuditReport'"
@@ -164,13 +174,17 @@ def validate_bsi_report(report: Dict[str, Any], *, strict: bool = False) -> Vali
     known_ids, current_ids, id_category = _collect_chapter_7_index(root, issues)
     referenced_ids: Set[str] = set()
 
-    _check_chapter_1(root.get("allgemeines") or {}, issues)
+    _check_chapter_1(root.get("allgemeines") or {}, known_ids, referenced_ids, issues)
     _check_voraudit(root.get("voraudit") or {}, known_ids, referenced_ids, issues)
     _check_chapter_3(root.get("dokumentenpruefung") or {}, known_ids, referenced_ids, issues)
     _check_chapter_4(root.get("erstellungEinesPruefplans") or {}, issues)
     _check_chapter_5(root.get("vorOrtAudit") or {}, known_ids, referenced_ids, id_category, issues)
     _check_chapter_6(root.get("gesamtvotum") or {}, known_ids, referenced_ids, issues)
     _check_orphan_findings(current_ids, referenced_ids, issues)
+    _check_checker_warnings(
+        list(checker_entries) if checker_entries is not None else list(root.get("checkerWarnings") or []),
+        issues,
+    )
 
     result = ValidationReport(issues=issues)
     if strict and not result.ok:
@@ -209,39 +223,36 @@ def enrich_on_site_consistency(report: Dict[str, Any]) -> Dict[str, int]:
         or []
     )
 
-    by_req_and_zo: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    by_req_only: Dict[str, List[Dict[str, Any]]] = {}
+    by_req: Dict[str, List[Dict[str, Any]]] = {}
     for bp in bausteine:
         if not isinstance(bp, dict):
             continue
         if lead_auditor and not str(bp.get("auditor") or "").strip():
             bp["auditor"] = lead_auditor
             counts["auditor_prefilled"] += 1
-        zo = _norm_token(bp.get("bezogenAufZielobjekt"))
         for anf in bp.get("anforderungen") or []:
             if not isinstance(anf, dict):
                 continue
             cid = str(anf.get("nummer") or "").strip()
             note = str(anf.get("auditfeststellung") or "").strip()
             if cid and note:
-                entry = {"anf": anf, "bp": bp}
-                by_req_and_zo[(cid, zo)] = entry
-                by_req_only.setdefault(cid, []).append(entry)
+                by_req.setdefault(cid, []).append({"anf": anf, "bp": bp})
 
     for mp in massnahmen:
         if not isinstance(mp, dict):
             continue
-        if lead_auditor and "auditor" in mp and not str(mp.get("auditor") or "").strip():
+        if lead_auditor and str(mp.get("massnahme") or "").strip() and not str(mp.get("auditor") or "").strip():
             mp["auditor"] = lead_auditor
             counts["auditor_prefilled"] += 1
         req_match = _REQUIREMENT_ID_RE.search(str(mp.get("massnahme") or ""))
         if not req_match:
             continue
         req_id = req_match.group(1)
-        zo = _norm_token(mp.get("zielobjekt"))
-        source = by_req_and_zo.get((req_id, zo))
-        if source is None and len(by_req_only.get(req_id, ())) == 1:
-            source = by_req_only[req_id][0]
+        candidates = [
+            entry for entry in by_req.get(req_id, ())
+            if _zielobjekte_compatible(entry["bp"], mp.get("zielobjekt"))
+        ]
+        source = candidates[0] if len(candidates) == 1 else None
         if source is None:
             continue
 
@@ -338,13 +349,32 @@ async def proofread_onsite_notes(
 
     payload_items = [{"index": idx, "text": text} for idx, (_, _, text) in enumerate(targets)]
     prompt = _PROOFREAD_PROMPT.replace("{items_json}", json.dumps(payload_items, ensure_ascii=False, indent=2))
-    cache_key = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]
+    key_material = json.dumps(
+        {
+            "prompt": prompt,
+            "schema": _PROOFREAD_SCHEMA,
+            "model": getattr(ai_client, "model", ""),
+            "thinking": "low",
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    cache_key = hashlib.sha256(key_material.encode("utf-8")).hexdigest()[:16]
     cache_path = f"{cache_prefix}/{cache_key}.json"
 
     response: Optional[Dict[str, Any]] = None
-    if gcs_client is not None and gcs_client.blob_exists(cache_path):
-        response = gcs_client.read_json(cache_path)
-    else:
+    if gcs_client is not None:
+        read_async = getattr(gcs_client, "read_json_async", None)
+        if callable(read_async):
+            try:
+                maybe = read_async(cache_path)
+                response = await maybe if inspect.isawaitable(maybe) else maybe
+            except Exception:
+                response = None
+        elif hasattr(gcs_client, "blob_exists") and gcs_client.blob_exists(cache_path):
+            response = gcs_client.read_json(cache_path)
+
+    if response is None:
         response = await ai_client.generate_json_response(
             prompt=prompt,
             json_schema=_PROOFREAD_SCHEMA,
@@ -352,7 +382,13 @@ async def proofread_onsite_notes(
             thinking_level="low",
         )
         if gcs_client is not None:
-            gcs_client.write_json(response, cache_path)
+            write_async = getattr(gcs_client, "write_json_async", None)
+            if callable(write_async):
+                maybe_w = write_async(response, cache_path)
+                if inspect.isawaitable(maybe_w):
+                    await maybe_w
+            elif hasattr(gcs_client, "write_json"):
+                gcs_client.write_json(response, cache_path)
 
     diffs: List[Dict[str, Any]] = []
     rejected = 0
@@ -366,9 +402,10 @@ async def proofread_onsite_notes(
         after = by_idx.get(idx, before).strip()
         if not after or after == before:
             continue
-        if _evidence_tokens(before) != _evidence_tokens(after):
+        similarity = difflib.SequenceMatcher(a=before.casefold(), b=after.casefold()).ratio()
+        if _evidence_token_counts(before) != _evidence_token_counts(after) or similarity < 0.70:
             rejected += 1
-            logging.warning(f"Rejected proofread edit at {path}: evidence tokens changed.")
+            logging.warning(f"Rejected proofread edit at {path}: evidence tokens or text similarity drifted.")
             continue
         diffs.append({"path": path, "before": before, "after": after})
         if apply:
@@ -383,13 +420,45 @@ async def proofread_onsite_notes(
 
 # ---------------------------------------------------------------------- internal checks
 
-def _evidence_tokens(text: str) -> Set[str]:
-    tokens: Set[str] = set()
+def _evidence_token_counts(text: str) -> Counter:
+    """Multiset of identifier/date/number tokens AND uppercase security acronyms (`ISB`, `PKI`, `SIEM`)."""
+    counts: Counter = Counter()
     for raw in _EVIDENCE_TOKEN_RE.findall(str(text or "")):
-        tok = raw.strip("._/-").casefold()
-        if any(ch.isdigit() for ch in tok):
-            tokens.add(tok)
-    return tokens
+        stripped = raw.strip("._/-")
+        if not stripped:
+            continue
+        if any(ch.isdigit() for ch in stripped):
+            counts[stripped.casefold()] += 1
+        elif len(stripped) >= 2 and stripped.isalpha() and stripped.isupper():
+            counts[stripped] += 1
+    return counts
+
+
+_VERBUND_ALIASES = frozenset({
+    "",
+    "n/a",
+    INFORMATIONSVERBUND_KUERZEL.lower(),
+    "gesamter informationsverbund",
+    "informationsverbund gesamt",
+})
+
+
+def _zielobjekte_compatible(bp: Dict[str, Any], mp_zielobjekt: Any) -> bool:
+    """True only when a 5.5.2 Bausteinprüfung and a 5.6.2 Maßnahme refer to the same Zielobjekt
+    (or one side applies to the whole Informationsverbund). Never mirrors across two distinct objects."""
+    mp_norm = _norm_token(mp_zielobjekt)
+    bp_name = _norm_token(bp.get("bezogenAufZielobjekt"))
+    bp_kuerzel = _norm_token(bp.get("zielobjektKuerzel"))
+    if mp_norm in _VERBUND_ALIASES or (bp_name in _VERBUND_ALIASES and bp_kuerzel in _VERBUND_ALIASES):
+        return True
+    if mp_norm in (bp_name, bp_kuerzel):
+        return True
+    if bp_kuerzel and bp_kuerzel not in _VERBUND_ALIASES:
+        if re.search(rf"(?<![\w-]){re.escape(bp_kuerzel)}(?![\w-])", mp_norm):
+            return True
+    if mp_norm and re.search(rf"(?<![\w-]){re.escape(mp_norm)}(?![\w-])", bp_name):
+        return True
+    return False
 
 
 def _norm_token(value: Any) -> str:
@@ -446,12 +515,21 @@ def _extract_lead_auditor_name(allgemeines: Dict[str, Any]) -> str:
     return ""
 
 
+def _a4_statuses_from_doku(doku: Any) -> List[str]:
+    mapping = {"ja": "Ja", "nein": "Nein", "teilweise": "teilweise", "entbehrlich": "entbehrlich"}
+    return [
+        mapping[m.lower()]
+        for m in re.findall(r"Umsetzungsstatus:\s*(Ja|Nein|teilweise|entbehrlich)\b", str(doku or ""), re.IGNORECASE)
+        if m.lower() in mapping
+    ]
+
+
 def _a4_status_from_doku(doku: Any) -> Optional[str]:
-    m = re.search(r"Umsetzungsstatus:\s*(Ja|Nein|teilweise|entbehrlich)\b", str(doku or ""), re.IGNORECASE)
-    if not m:
+    statuses = _a4_statuses_from_doku(doku)
+    if not statuses:
         return None
-    val = m.group(1).lower()
-    return {"ja": "Ja", "nein": "Nein", "teilweise": "teilweise", "entbehrlich": "entbehrlich"}.get(val)
+    unique = set(statuses)
+    return next(iter(unique)) if len(unique) == 1 else "teilweise"
 
 
 def _a4_disagrees_with_bewertung(massnahme_row: Dict[str, Any]) -> bool:
@@ -475,6 +553,7 @@ def _collect_chapter_7_index(
     known_ids: Set[str] = set()
     current_ids: Set[str] = set()
     id_category: Dict[str, str] = {}
+    seen_by_origin: Set[Tuple[bool, str]] = set()
     tables = root.get("anhang", {}).get("abweichungenUndEmpfehlungen") or {}
     for category, table_key in FINDINGS_TABLES.items():
         rows = tables.get(table_key, {}).get("table", {}).get("rows") or []
@@ -482,9 +561,10 @@ def _collect_chapter_7_index(
             if not isinstance(row, dict):
                 continue
             raw_id = str(row.get("Nummer") or "").strip()
+            prev = is_previous_row(row)
             path = f"bsiAuditReport.anhang.abweichungenUndEmpfehlungen.{table_key}.table.rows[{r_idx}].Nummer"
             if not ID_RE.fullmatch(raw_id) or not raw_id.startswith(f"{category}-"):
-                if not is_previous_row(row):
+                if not prev:
                     issues.append(ValidationIssue(
                         code="INVALID_CHAPTER7_ID",
                         severity="blocker",
@@ -494,9 +574,19 @@ def _collect_chapter_7_index(
                     ))
                 continue
             cid = canonical_id(raw_id)
+            origin_key = (prev, cid)
+            if origin_key in seen_by_origin or (cid in known_ids and id_category.get(cid) == category):
+                issues.append(ValidationIssue(
+                    code="DUPLICATE_CHAPTER7_ID",
+                    severity="blocker",
+                    subchapter="7.2",
+                    path=path,
+                    message=f"Doppelte Feststellungsnummer {raw_id} in Kapitel 7.2.",
+                ))
+            seen_by_origin.add(origin_key)
             known_ids.add(cid)
             id_category[cid] = category
-            if not is_previous_row(row):
+            if not prev:
                 current_ids.add(cid)
     return known_ids, current_ids, id_category
 
@@ -570,12 +660,16 @@ def _check_question_block(
     skip_after_first_false: bool = False,
     optional_question_indices: Tuple[int, ...] = (),
     check_completeness_wording: bool = False,
+    extra_deviation_ids: Iterable[str] = (),
 ) -> None:
     content = section.get("content")
     if not isinstance(content, list):
         return
     sub = str(section.get("subchapterNumber") or section.get("chapterNumber") or path)
     refs, legacy_cats = _section_finding_refs(content, known_ids, referenced_ids, sub, path, issues)
+    for extra in extra_deviation_ids:
+        if extra not in refs:
+            refs.append(extra)
 
     questions = [(idx, item) for idx, item in enumerate(content) if isinstance(item, dict) and item.get("type") == "question"]
     gated_out = False
@@ -684,11 +778,24 @@ def _check_question_block(
                 ))
 
 
-def _check_chapter_1(allgemeines: Dict[str, Any], issues: List[ValidationIssue]) -> None:
-    # 1.4 <= 800 characters warning/blocker check
+def _check_chapter_1(
+    allgemeines: Dict[str, Any],
+    known_ids: Set[str],
+    referenced_ids: Set[str],
+    issues: List[ValidationIssue],
+) -> None:
+    # 1.4 <= 800 characters check + finding reference tracking
     iv_content = allgemeines.get("informationsverbund", {}).get("content") or []
+    _section_finding_refs(
+        iv_content,
+        known_ids,
+        referenced_ids,
+        "1.4",
+        "bsiAuditReport.allgemeines.informationsverbund",
+        issues,
+    )
     if len(iv_content) >= 2 and isinstance(iv_content[1], dict):
-        kurzbeschreibung = str(iv_content[1].get("text") or "").strip()
+        kurzbeschreibung = strip_generated_wording(str(iv_content[1].get("text") or "").strip())
         if len(kurzbeschreibung) > 800:
             issues.append(ValidationIssue(
                 code="SCOPE_DESCRIPTION_TOO_LONG",
@@ -697,6 +804,20 @@ def _check_chapter_1(allgemeines: Dict[str, Any], issues: List[ValidationIssue])
                 path="bsiAuditReport.allgemeines.informationsverbund.content[1].text",
                 message=f"Kurzbeschreibung des Informationsverbunds hat {len(kurzbeschreibung)} Zeichen (BSI-Richtwert <= 800 Zeichen).",
             ))
+
+    # 1.5 Audittyp validity check
+    audittyp = str(allgemeines.get("audittyp", {}).get("content") or "").strip()
+    if audittyp not in VALID_AUDIT_TYPES and audittyp not in ("Erstzertifizierungsaudit", "Rezertifizierungsaudit"):
+        issues.append(ValidationIssue(
+            code="INVALID_AUDIT_TYPE",
+            severity="blocker",
+            subchapter="1.5",
+            path="bsiAuditReport.allgemeines.audittyp.content",
+            message=(
+                f"Ungültiger oder mehrdeutiger Audittyp {audittyp!r} in Kapitel 1.5 "
+                f"(zulässig: {', '.join(VALID_AUDIT_TYPES)})."
+            ),
+        ))
 
     # 1.6 Expiry check if previous certificate expiry date is present
     proj = allgemeines.get("auditprojektierung") or {}
@@ -914,6 +1035,14 @@ def _check_chapter_5(
 
     # 5.5.1, 5.5.2, 5.5.3
     s55 = voa.get("verifikationDesITGrundschutzChecks") or {}
+    bausteine = s55.get("einzelergebnisse", {}).get("bausteinPruefungen") or []
+    s55_devs = [
+        canonical_id(tok)
+        for bp in bausteine if isinstance(bp, dict)
+        for anf in (bp.get("anforderungen") or []) if isinstance(anf, dict)
+        for tok in ID_RE.findall(str(anf.get("abweichungen") or ""))
+        if canonical_id(tok) in known_ids and canonical_id(tok).startswith(("AG-", "AS-"))
+    ]
     if isinstance(s55.get("zusammenfassung"), dict):
         _check_question_block(
             s55["zusammenfassung"],
@@ -921,6 +1050,7 @@ def _check_chapter_5(
             known_ids,
             referenced_ids,
             issues,
+            extra_deviation_ids=s55_devs,
         )
     if isinstance(s55.get("ergebnis"), dict):
         _section_finding_refs(
@@ -932,7 +1062,6 @@ def _check_chapter_5(
             issues,
         )
 
-    bausteine = s55.get("einzelergebnisse", {}).get("bausteinPruefungen") or []
     for b_idx, bp in enumerate(bausteine):
         if not isinstance(bp, dict):
             continue
@@ -964,6 +1093,13 @@ def _check_chapter_5(
 
     # 5.6.1, 5.6.2, 5.6.3
     s56 = voa.get("risikoanalyseA5") or {}
+    massnahmen = s56.get("einzelergebnisseDerRisikoanalyse", {}).get("massnahmenPruefungen") or []
+    s56_devs = [
+        canonical_id(tok)
+        for mp in massnahmen if isinstance(mp, dict)
+        for tok in ID_RE.findall(str(mp.get("abweichungen") or ""))
+        if canonical_id(tok) in known_ids and canonical_id(tok).startswith(("AG-", "AS-"))
+    ]
     if isinstance(s56.get("zusammenfassungDerRisikoanalyse"), dict):
         _check_question_block(
             s56["zusammenfassungDerRisikoanalyse"],
@@ -972,6 +1108,7 @@ def _check_chapter_5(
             referenced_ids,
             issues,
             skip_after_first_false=True,
+            extra_deviation_ids=s56_devs,
         )
     if isinstance(s56.get("ergebnisDerRisikoanalyse"), dict):
         _section_finding_refs(
@@ -983,7 +1120,6 @@ def _check_chapter_5(
             issues,
         )
 
-    massnahmen = s56.get("einzelergebnisseDerRisikoanalyse", {}).get("massnahmenPruefungen") or []
     for m_idx, mp in enumerate(massnahmen):
         if not isinstance(mp, dict):
             continue
@@ -991,6 +1127,15 @@ def _check_chapter_5(
         if not m_label:
             continue  # untouched empty template placeholder row
         m_path = f"bsiAuditReport.vorOrtAudit.risikoanalyseA5.einzelergebnisseDerRisikoanalyse.massnahmenPruefungen[{m_idx}]"
+        bew = str(mp.get("bewertung") or "").strip()
+        if bew and bew != "N/A" and not str(mp.get("auditor") or "").strip():
+            issues.append(ValidationIssue(
+                code="MISSING_AUDITOR",
+                severity="blocker",
+                subchapter="5.6.2",
+                path=f"{m_path}.auditor",
+                message=f"Feld 'Auditor(en)' fehlt bei Risikoanalyse-Maßnahme '{m_label}'.",
+            ))
         _check_checklist_item(
             mp,
             label=m_label,
@@ -1160,4 +1305,28 @@ def _check_orphan_findings(
             subchapter="7.2",
             path=f"finding-{cid}",
             message=f"Aktuelle Feststellung {cid} in Kapitel 7.2 wird nirgends im Hauptteil (Kapitel 1–6) referenziert.",
+        ))
+
+
+def _check_checker_warnings(
+    entries: List[Dict[str, Any]],
+    issues: List[ValidationIssue],
+) -> None:
+    """Surface Maker-Checker items marked `needs_human_review=True` so unverified outputs never pass silently."""
+    for entry in entries:
+        if not isinstance(entry, dict) or not entry.get("needs_human_review"):
+            continue
+        verdict = entry.get("verdict")
+        task = str(entry.get("task") or entry.get("stage") or "unknown")
+        probs = "; ".join(str(p) for p in (entry.get("probleme") or [])[:3])
+        severity = "blocker" if verdict == "fail" else "warning"
+        issues.append(ValidationIssue(
+            code="CHECKER_HUMAN_REVIEW_REQUIRED",
+            severity=severity,
+            subchapter=str(entry.get("stage") or "QS"),
+            path="bsiAuditReport.checkerWarnings",
+            message=(
+                f"Vier-Augen-Prüfung ({verdict or 'offen'}) erfordert manuelle Freigabe bei '{task}'"
+                + (f": {probs}" if probs else ".")
+            ),
         ))

@@ -485,9 +485,20 @@
                     } else if (data && data.stage === 'Finalize-Report' && Array.isArray(data.decisions)) {
                         finalizeLog = data;
                         finalizeLog._fileName = file.name;
+                    } else if (Array.isArray(data) && data.every(it => it && typeof it === 'object' && ('stage' in it || 'verdict' in it || 'freigabe' in it))) {
+                        if (reportData?.bsiAuditReport) {
+                            reportData.bsiAuditReport.checkerWarnings = data.filter(it => it.needs_human_review);
+                            markDirty();
+                        } else {
+                            window._pendingCheckerLog = data;
+                        }
                     } else {
-                        alert(`${file.name} is neither an audit report (bsiAuditReport) nor a finalize log (stage "Finalize-Report").`);
+                        alert(`${file.name} is neither an audit report (bsiAuditReport), a finalize log, nor a checker_log.json.`);
                         return;
+                    }
+                    if (reportData?.bsiAuditReport && Array.isArray(window._pendingCheckerLog)) {
+                        reportData.bsiAuditReport.checkerWarnings = window._pendingCheckerLog.filter(it => it.needs_human_review);
+                        window._pendingCheckerLog = null;
                     }
                     refreshView();
                 };
@@ -552,14 +563,14 @@
         // text ("siehe E-02 im Gebäudeplan"), as in report_references.py.
         function extractFindingIdsFromText(text) {
             const source = String(text || '');
-            const clauseRe = /^\s*\[((?:AG|AS|E)-\d+)\]|(?:\b(?:Abweichungen|Empfehlungen):\s*siehe\s+Kapitel\s+7(?:\.2)?\s*\(([^)]*)\))|(?:\bsiehe\s+Kapitel\s+7(?:\.2)?\s*\(([^)]*)\))|(?:\b(?:siehe|vgl\.?)\s+((?:(?:AG|AS|E)-\d+(?![A-Za-z0-9_-])(?:\s*(?:,|und|sowie|\/)\s*)?)+))/gi;
+            const clauseRe = /^\s*\[((?:AG|AS|E)-\d+)\]|(?:\b(?:Abweichungen|Empfehlungen):\s*(?:siehe\s+Kapitel\s+7(?:\.2)?\s*\(([^)]*)\)|((?:(?:AG|AS|E)-\d+(?![A-Za-z0-9_-])(?:\s*(?:,|und|sowie|\/)\s*)?)+)))|(?:\bsiehe\s+Kapitel\s+7(?:\.2)?\s*\(([^)]*)\))|(?:\b(?:siehe|vgl\.?)\s+((?:(?:AG|AS|E)-\d+(?![A-Za-z0-9_-])(?:\s*(?:,|und|sowie|\/)\s*)?)+))/gi;
             const known = knownFindingIds();
             const canonical = id => id.replace(/-0*(\d+)$/, '-$1');
             const found = [];
             let match;
             while ((match = clauseRe.exec(source)) !== null) {
-                const loose = match[4] !== undefined;
-                const seg = match[1] || match[2] || match[3] || match[4] || '';
+                const loose = match[3] !== undefined || match[5] !== undefined;
+                const seg = match[1] || match[2] || match[3] || match[4] || match[5] || '';
                 const ids = seg.match(/(?<![A-Za-z0-9_-])(?:AG|AS|E)-\d+(?![A-Za-z0-9_-])/g) || [];
                 ids.forEach(id => {
                     if (loose && !known.has(canonical(id))) return;
@@ -691,6 +702,7 @@
             reportContainer.appendChild(panelSlot);
             if (finalizeLog) reportContainer.appendChild(renderFinalizerPanel());
             for (const key in report) {
+                if (key === 'checkerWarnings') continue;
                 const chapterData = report[key];
                 if (typeof chapterData === 'object' && chapterData !== null) {
                      reportContainer.appendChild(renderChapter(key, chapterData, `bsiAuditReport.${key}`));
@@ -700,6 +712,14 @@
             refreshValidationPanel();
             window.scrollTo(0, currentScroll);
         }
+
+        function appendLabel(wrapper, label, forId) {
+            if (!label) return;
+            const lbl = document.createElement('label');
+            if (forId) lbl.htmlFor = forId;
+            lbl.textContent = label;
+            wrapper.appendChild(lbl);
+        }
         
         function renderChapter(key, chapterData, path) {
             const chapterDiv = document.createElement('div');
@@ -707,8 +727,18 @@
             chapterDiv.dataset.chapterKey = key;
             
             const navId = `nav-${path.replace(/[.\[\]]/g, '-')}`;
-            if(chapterData.title) chapterDiv.innerHTML += `<h2 id="${navId}">${chapterData.chapterNumber || ''} ${chapterData.title}</h2>`;
-            if(chapterData.description) chapterDiv.innerHTML += `<p class="description">${chapterData.description}</p>`;
+            if (chapterData.title) {
+                const h2 = document.createElement('h2');
+                h2.id = navId;
+                h2.textContent = `${chapterData.chapterNumber || ''} ${chapterData.title}`.trim();
+                chapterDiv.appendChild(h2);
+            }
+            if (chapterData.description) {
+                const p = document.createElement('p');
+                p.className = 'description';
+                p.textContent = chapterData.description;
+                chapterDiv.appendChild(p);
+            }
 
              // --- Custom Rendering for specific Chapters ---
             if (key === 'voraudit') {
@@ -733,8 +763,18 @@
             sectionDiv.className = 'subchapter';
             
             const navId = `nav-${path.replace(/[.\[\]]/g, '-')}`;
-            if (sectionData.title) sectionDiv.innerHTML += `<h3 id="${navId}">${sectionData.subchapterNumber || ''} ${sectionData.title}</h3>`;
-            if (sectionData.description) sectionDiv.innerHTML += `<p class="description">${sectionData.description}</p>`;
+            if (sectionData.title) {
+                const h3 = document.createElement('h3');
+                h3.id = navId;
+                h3.textContent = `${sectionData.subchapterNumber || ''} ${sectionData.title}`.trim();
+                sectionDiv.appendChild(h3);
+            }
+            if (sectionData.description) {
+                const p = document.createElement('p');
+                p.className = 'description';
+                p.textContent = sectionData.description;
+                sectionDiv.appendChild(p);
+            }
             
             const handledKeys = ['title', 'description', 'subchapterNumber'];
             
@@ -793,7 +833,7 @@
         function createInputField(label, value, type, path) {
             const wrapper = document.createElement('div');
             wrapper.className = 'content-item';
-            if (label) wrapper.innerHTML = `<label for="${path}">${label}</label>`;
+            appendLabel(wrapper, label, path);
             const input = document.createElement('input');
             input.type = type || 'text';
             input.value = value || '';
@@ -806,7 +846,7 @@
         function createReadOnlyField(label, value) {
             const wrapper = document.createElement('div');
             wrapper.className = 'content-item';
-            if (label) wrapper.innerHTML = `<label>${label}</label>`;
+            appendLabel(wrapper, label);
             const div = document.createElement('div');
             div.className = 'read-only-field';
             div.textContent = value || 'N/A';
@@ -817,9 +857,15 @@
         function createSelect(label, value, path) {
             const wrapper = document.createElement('div');
             wrapper.className = 'content-item';
-            if (label) wrapper.innerHTML = `<label for="${path}">${label}</label>`;
+            appendLabel(wrapper, label, path);
             const select = document.createElement('select');
-            select.innerHTML = `<option value="true" ${value === true ? 'selected' : ''}>Ja</option><option value="false" ${value === false ? 'selected' : ''}>Nein</option><option value="" ${value === null || value === undefined ? 'selected' : ''}>N/A</option>`;
+            [['true', 'Ja', value === true], ['false', 'Nein', value === false], ['', 'N/A', value === null || value === undefined]].forEach(([val, txt, sel]) => {
+                const o = document.createElement('option');
+                o.value = val;
+                o.textContent = txt;
+                o.selected = sel;
+                select.appendChild(o);
+            });
             select.id = path;
             select.dataset.path = path;
             wrapper.appendChild(select);
@@ -830,7 +876,7 @@
             // A text-valued select (unlike createSelect, which holds Ja/Nein as booleans).
             const wrapper = document.createElement('div');
             wrapper.className = 'content-item';
-            if (label) wrapper.innerHTML = `<label for="${path}">${label}</label>`;
+            appendLabel(wrapper, label, path);
             const select = document.createElement('select');
             const current = value || '';
             const choices = options.includes(current) || !current ? options : [current, ...options];
@@ -851,7 +897,7 @@
         function createTextArea(label, value, path, isFindingSource = false, context = {}) {
             const wrapper = document.createElement('div');
             wrapper.className = 'content-item';
-            if (label) wrapper.innerHTML = `<label for="${path}">${label}</label>`;
+            appendLabel(wrapper, label, path);
             const textarea = document.createElement('textarea');
             textarea.id = path;
             textarea.dataset.path = path;
@@ -971,8 +1017,16 @@
 
             const signatureDiv = document.createElement('div');
             signatureDiv.className = 'content-item';
-            signatureDiv.innerHTML = `<br><br><hr style="width: 250px; margin-left: 0;">
-            <p style="margin-top: 5px;">${votum.unterschrift || 'Unterschrift des Auditteamleiters'}</p>`;
+            signatureDiv.appendChild(document.createElement('br'));
+            signatureDiv.appendChild(document.createElement('br'));
+            const hr = document.createElement('hr');
+            hr.style.width = '250px';
+            hr.style.marginLeft = '0';
+            signatureDiv.appendChild(hr);
+            const sigP = document.createElement('p');
+            sigP.style.marginTop = '5px';
+            sigP.textContent = votum.unterschrift || 'Unterschrift des Auditteamleiters';
+            signatureDiv.appendChild(sigP);
             container.appendChild(signatureDiv);
 
             return container;
@@ -1057,6 +1111,9 @@
 
                     mBlock.appendChild(createReadOnlyField('Maßnahme', massnahme.massnahme));
                     mBlock.appendChild(createReadOnlyField('Zielobjekt', massnahme.zielobjekt));
+                    mBlock.appendChild(createInputField('Auditiert am', massnahme.auditiertAm, 'text', `${mPath}.auditiertAm`));
+                    mBlock.appendChild(createInputField('Auditor(en)', massnahme.auditor, 'text', `${mPath}.auditor`));
+                    mBlock.appendChild(createInputField('Befragt wurde', massnahme.befragtWurde, 'text', `${mPath}.befragtWurde`));
 
                     mBlock.appendChild(createChoiceField('Bewertung der Maßnahme', massnahme.bewertung, `${mPath}.bewertung`,
                         ['Umgesetzt', 'Teilweise umgesetzt', 'Nicht umgesetzt', 'Entbehrlich', 'N/A']));
@@ -1763,7 +1820,13 @@
             'zielobjekte mit einem schutzbedarf "hoch" oder "sehr hoch"',
             'zielobjekte mit einem schutzbedarf „hoch“ oder „sehr hoch“',
             'bewertung des isms mit hilfe eines reifegradmodells',
+            'wurden alle empfehlungen angemessen berücksichtigt',
         ];
+        const VALID_AUDIT_TYPES_JS = new Set([
+            'Erst-Zertifizierung', 'Re-Zertifizierung', '1. Überwachungsaudit', '2. Überwachungsaudit',
+            'Erstzertifizierungsaudit', 'Rezertifizierungsaudit',
+        ]);
+        const VERBUND_ALIASES_JS = new Set(['', 'n/a', 'informationsverbund', 'gesamter informationsverbund', 'informationsverbund gesamt']);
         const INVERTED_SNIPPETS_JS = ['sicherheit des informationsverbundes beeinträchtigt'];
         const AMBIGUOUS_COMPLETENESS_JS_RE = /\b(?:im\s+wesentlichen|die\s+wesentlichen|wesentliche[nrsm]?\s+(?:anwendungen|it-systeme|systeme|geschäftsprozesse|prozesse|kommunikationsverbindungen|verbindungen|netzwerkbereiche|netzbereiche|komponenten|räume|gebäude|standorte|zielobjekte|dienstleister|bausteine))\b/i;
         const CROSS_REF_STUB_JS_RE = /\b(?:im\s+baustein\s+nachgewiesen|siehe\s+(?:baustein|kapitel\s+5\.5(?:\.2)?|5\.5\.2)|bereits\s+im\s+baustein\s+geprüft)\b/i;
@@ -1794,6 +1857,27 @@
             return '';
         }
 
+        function zielobjekteCompatibleJs(bp, mpZielobjekt) {
+            const norm = s => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+            const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const mpNorm = norm(mpZielobjekt);
+            const bpName = norm(bp?.bezogenAufZielobjekt);
+            const bpKuerzel = norm(bp?.zielobjektKuerzel);
+            if (VERBUND_ALIASES_JS.has(mpNorm) || (VERBUND_ALIASES_JS.has(bpName) && VERBUND_ALIASES_JS.has(bpKuerzel))) return true;
+            if (mpNorm === bpName || mpNorm === bpKuerzel) return true;
+            if (bpKuerzel && !VERBUND_ALIASES_JS.has(bpKuerzel) && new RegExp(`(^|[^\\w-])${esc(bpKuerzel)}(?![\\w-])`).test(mpNorm)) return true;
+            if (mpNorm && new RegExp(`(^|[^\\w-])${esc(mpNorm)}(?![\\w-])`).test(bpName)) return true;
+            return false;
+        }
+
+        function a4ExpectedBewertungJs(doku) {
+            const hits = Array.from(String(doku || '').matchAll(/Umsetzungsstatus:\s*(Ja|Nein|teilweise|entbehrlich)\b/gi), m => m[1].toLowerCase());
+            if (!hits.length) return null;
+            const uniq = Array.from(new Set(hits));
+            const mapExpected = { ja: 'Umgesetzt', nein: 'Nicht umgesetzt', teilweise: 'Teilweise umgesetzt', entbehrlich: 'Entbehrlich' };
+            return uniq.length === 1 ? mapExpected[uniq[0]] : 'Teilweise umgesetzt';
+        }
+
         function applyOnSiteConsistencyJs() {
             if (!reportData?.bsiAuditReport) return;
             syncUiToData();
@@ -1804,30 +1888,29 @@
             const massnahmen = voa.risikoanalyseA5?.einzelergebnisseDerRisikoanalyse?.massnahmenPruefungen || [];
             let prefilled = 0, mirrored = 0, derived = 0;
 
-            const byReqAndZo = new Map();
-            const byReqOnly = new Map();
+            const byReq = new Map();
             bausteine.forEach(bp => {
                 if (lead && !String(bp.auditor || '').trim()) { bp.auditor = lead; prefilled++; }
-                const zo = String(bp.bezogenAufZielobjekt || '').trim().toLowerCase();
                 (bp.anforderungen || []).forEach(anf => {
                     const cid = String(anf.nummer || '').trim();
                     const note = String(anf.auditfeststellung || '').trim();
                     if (cid && note) {
-                        const entry = { anf, bp };
-                        byReqAndZo.set(`${cid}::${zo}`, entry);
-                        if (!byReqOnly.has(cid)) byReqOnly.set(cid, []);
-                        byReqOnly.get(cid).push(entry);
+                        if (!byReq.has(cid)) byReq.set(cid, []);
+                        byReq.get(cid).push({ anf, bp });
                     }
                 });
             });
 
             massnahmen.forEach(mp => {
+                if (lead && String(mp.massnahme || '').trim() && !String(mp.auditor || '').trim()) {
+                    mp.auditor = lead;
+                    prefilled++;
+                }
                 const mMatch = String(mp.massnahme || '').match(/\b([A-Z]{2,6}(?:\.\d+)+\.A\d+)\b/);
                 if (!mMatch) return;
                 const reqId = mMatch[1];
-                const zo = String(mp.zielobjekt || '').trim().toLowerCase();
-                let source = byReqAndZo.get(`${reqId}::${zo}`);
-                if (!source && (byReqOnly.get(reqId) || []).length === 1) source = byReqOnly.get(reqId)[0];
+                const candidates = (byReq.get(reqId) || []).filter(entry => zielobjekteCompatibleJs(entry.bp, mp.zielobjekt));
+                const source = candidates.length === 1 ? candidates[0] : null;
                 if (!source) return;
                 const curNote = String(mp.auditfeststellung || '').trim();
                 if (!curNote || CROSS_REF_STUB_JS_RE.test(curNote)) {
@@ -1854,11 +1937,8 @@
                     && m.pruefmethode && Object.values(m.pruefmethode).some(Boolean)
                 );
                 if (allVerified) {
-                    const mapExpected = { ja: 'Umgesetzt', nein: 'Nicht umgesetzt', teilweise: 'Teilweise umgesetzt', entbehrlich: 'Entbehrlich' };
                     const mismatch = massnahmen.some(m => {
-                        const hit = String(m.dokuAntragsteller || '').match(/Umsetzungsstatus:\s*(Ja|Nein|teilweise|entbehrlich)\b/i);
-                        if (!hit) return false;
-                        const exp = mapExpected[hit[1].toLowerCase()];
+                        const exp = a4ExpectedBewertungJs(m.dokuAntragsteller);
                         return exp && String(m.bewertung || '').trim() !== exp;
                     });
                     qs[1].answer = !mismatch;
@@ -1882,24 +1962,41 @@
             if (!root) return issues;
             const canonical = id => String(id || '').trim().replace(/-0*(\d+)$/, '-$1');
             const known = new Set();
-            const currentIds = new Set();
+            const currentIdDomMap = new Map();
+            const seenByOrigin = new Set();
             const referenced = new Set();
 
             Object.entries(CATEGORY_TABLES).forEach(([cat, info]) => {
                 (findingsRows(cat) || []).forEach((row, idx) => {
                     const raw = String(row['Nummer'] || '').trim();
                     const prev = String(row['Quelle (Kapitel)'] || '').startsWith('Previous Audit');
+                    const cellPath = `${FINDINGS_PATH}.${info.key}.table.rows[${idx}].Nummer`;
                     if (new RegExp(`^${cat}-\\d+$`).test(raw)) {
                         const cid = canonical(raw);
+                        const originKey = `${prev}::${cid}`;
+                        if (seenByOrigin.has(originKey) || known.has(cid)) {
+                            issues.push({ severity: 'blocker', subchapter: '7.2', path: cellPath, message: `Doppelte Feststellungsnummer "${raw}".` });
+                        }
+                        seenByOrigin.add(originKey);
                         known.add(cid);
-                        if (!prev) currentIds.add(cid);
+                        if (!prev) currentIdDomMap.set(cid, raw);
                     } else if (!prev) {
-                        issues.push({ severity: 'blocker', subchapter: '7.2', path: `${FINDINGS_PATH}.${info.key}.table.rows[${idx}].Nummer`, message: `Ungültige Feststellungsnummer "${raw}".` });
+                        issues.push({ severity: 'blocker', subchapter: '7.2', path: cellPath, message: `Ungültige Feststellungsnummer "${raw}".` });
                     }
                 });
             });
 
-            const checkDate = s => /^\s*(\d{2}\.\d{2}\.\d{4}|\d{4}-\d{2}-\d{2})\s*$/.test(String(s || ''));
+            const checkDate = s => {
+                const str = String(s || '').trim();
+                let d, m, y;
+                const de = str.match(/^(\d{2})\.(\d{2})\.(\d{4})$/);
+                const iso = str.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+                if (de) { d = Number(de[1]); m = Number(de[2]); y = Number(de[3]); }
+                else if (iso) { y = Number(iso[1]); m = Number(iso[2]); d = Number(iso[3]); }
+                else return false;
+                const dt = new Date(Date.UTC(y, m - 1, d));
+                return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+            };
             const isCompliance = q => {
                 if (!q || q.type !== 'question' || q.answerType === 'date') return false;
                 const low = String(q.questionText || '').trim().toLowerCase();
@@ -1911,10 +2008,10 @@
                 return INVERTED_SNIPPETS_JS.some(sn => low.includes(sn)) ? !q.answer : q.answer;
             };
 
-            function checkQuestionBlock(sec, path, skipFirstFalse = false, optIndices = [], completenessGuard = false) {
+            function checkQuestionBlock(sec, path, skipFirstFalse = false, optIndices = [], completenessGuard = false, extraDevs = []) {
                 if (!sec || !Array.isArray(sec.content)) return;
                 const sub = sec.subchapterNumber || sec.chapterNumber || path;
-                const refs = [];
+                const refs = [...extraDevs];
                 const legacyCats = [];
                 sec.content.forEach((item, idx) => {
                     if (!item) return;
@@ -1970,15 +2067,22 @@
                 }
             }
 
-            // Kap. 1.4 & 1.8
-            const ivDesc = String(root.allgemeines?.informationsverbund?.content?.[1]?.text || '').trim();
-            if (ivDesc.length > 800) issues.push({ severity: 'warning', subchapter: '1.4', path: 'bsiAuditReport.allgemeines.informationsverbund.content[1].text', message: `Kurzbeschreibung hat ${ivDesc.length} Zeichen (Richtwert <= 800).` });
+            // Kap. 1.4, 1.5 & 1.8
+            checkQuestionBlock(root.allgemeines?.informationsverbund, 'bsiAuditReport.allgemeines.informationsverbund');
+            const ivRaw = String(root.allgemeines?.informationsverbund?.content?.[1]?.text || '').replace(/(?:Abweichungen|Empfehlungen): siehe Kapitel 7\.2 \([^)]*\)\./g, '').trim();
+            if (ivRaw.length > 800) issues.push({ severity: 'warning', subchapter: '1.4', path: 'bsiAuditReport.allgemeines.informationsverbund.content[1].text', message: `Kurzbeschreibung hat ${ivRaw.length} Zeichen (Richtwert <= 800).` });
+            const audittyp = String(root.allgemeines?.audittyp?.content || '').trim();
+            if (!VALID_AUDIT_TYPES_JS.has(audittyp)) issues.push({ severity: 'blocker', subchapter: '1.5', path: 'bsiAuditReport.allgemeines.audittyp.content', message: `Ungültiger Audittyp "${audittyp}" (Kap. 1.5).` });
             const fgRows = root.allgemeines?.formaleGrundlagen?.table?.rows || [];
-            fgRows.forEach((r, idx) => {
-                if (!String(r['Version / Edition, Datum'] || '').trim()) {
-                    issues.push({ severity: 'blocker', subchapter: '1.8', path: `bsiAuditReport.allgemeines.formaleGrundlagen.table.rows[${idx}].Version / Edition, Datum`, message: `Versionsangabe fehlt für "${r['Bezeichnung'] || '?'}".` });
-                }
-            });
+            if (!fgRows.length) {
+                issues.push({ severity: 'blocker', subchapter: '1.8', path: 'bsiAuditReport.allgemeines.formaleGrundlagen.table.rows', message: 'Tabelle Formale Grundlagen (Kap. 1.8) ist leer.' });
+            } else {
+                fgRows.forEach((r, idx) => {
+                    if (!String(r['Version / Edition, Datum'] || '').trim()) {
+                        issues.push({ severity: 'blocker', subchapter: '1.8', path: `bsiAuditReport.allgemeines.formaleGrundlagen.table.rows[${idx}].Version / Edition, Datum`, message: `Versionsangabe fehlt für "${r['Bezeichnung'] || '?'}".` });
+                    }
+                });
+            }
 
             checkQuestionBlock(root.voraudit, 'bsiAuditReport.voraudit', true);
             (function walkCh3(node, p) {
@@ -2009,8 +2113,14 @@
             } else if (q54?.answer === true) {
                 checkQuestionBlock({ ...(voa.einhaltungAuflagen?.bearbeitungAuflagen || {}), subchapterNumber: '5.4' }, 'bsiAuditReport.vorOrtAudit.einhaltungAuflagen.bearbeitungAuflagen');
             }
-            checkQuestionBlock(voa.verifikationDesITGrundschutzChecks?.zusammenfassung, 'bsiAuditReport.vorOrtAudit.verifikationDesITGrundschutzChecks.zusammenfassung');
-            checkQuestionBlock(voa.risikoanalyseA5?.zusammenfassungDerRisikoanalyse, 'bsiAuditReport.vorOrtAudit.risikoanalyseA5.zusammenfassungDerRisikoanalyse', true);
+            const s55Devs = (voa.verifikationDesITGrundschutzChecks?.einzelergebnisse?.bausteinPruefungen || []).flatMap(bp =>
+                (bp?.anforderungen || []).flatMap(a => (String(a?.abweichungen || '').match(/\b(?:AG|AS)-\d+\b/g) || []).map(canonical).filter(id => known.has(id)))
+            );
+            const s56Devs = (voa.risikoanalyseA5?.einzelergebnisseDerRisikoanalyse?.massnahmenPruefungen || []).flatMap(m =>
+                (String(m?.abweichungen || '').match(/\b(?:AG|AS)-\d+\b/g) || []).map(canonical).filter(id => known.has(id))
+            );
+            checkQuestionBlock(voa.verifikationDesITGrundschutzChecks?.zusammenfassung, 'bsiAuditReport.vorOrtAudit.verifikationDesITGrundschutzChecks.zusammenfassung', false, [], false, s55Devs);
+            checkQuestionBlock(voa.risikoanalyseA5?.zusammenfassungDerRisikoanalyse, 'bsiAuditReport.vorOrtAudit.risikoanalyseA5.zusammenfassungDerRisikoanalyse', true, [], false, s56Devs);
             checkQuestionBlock(voa.verifikationDesITGrundschutzChecks?.ergebnis, 'bsiAuditReport.vorOrtAudit.verifikationDesITGrundschutzChecks.ergebnis');
             checkQuestionBlock(voa.risikoanalyseA5?.ergebnisDerRisikoanalyse, 'bsiAuditReport.vorOrtAudit.risikoanalyseA5.ergebnisDerRisikoanalyse');
 
@@ -2032,8 +2142,8 @@
                 }
                 if (isRisk && note && CROSS_REF_STUB_JS_RE.test(note) && note.length < 80) issues.push({ severity: 'blocker', subchapter: sub, path: `${p}.auditfeststellung`, message: `Unaufgelöster Querverweis in 5.6.2 bei "${label}".` });
                 if (isRisk && bew === 'Nicht umgesetzt') {
-                    const a4Ja = /Umsetzungsstatus:\s*Ja\b/i.test(String(row.dokuAntragsteller || ''));
-                    if ((a4Ja || (ids.length && !hasDev)) && !hasDev) issues.push({ severity: 'blocker', subchapter: sub, path: `${p}.abweichungen`, message: `Risikoanalyse-Maßnahme "${label}" ist "Nicht umgesetzt", trägt aber keine AG/AS.` });
+                    const expBew = a4ExpectedBewertungJs(row.dokuAntragsteller);
+                    if ((expBew === 'Umgesetzt' || (ids.length && !hasDev)) && !hasDev) issues.push({ severity: 'blocker', subchapter: sub, path: `${p}.abweichungen`, message: `Risikoanalyse-Maßnahme "${label}" ist "Nicht umgesetzt", trägt aber keine AG/AS.` });
                 }
             };
 
@@ -2045,23 +2155,54 @@
             });
             (voa.risikoanalyseA5?.einzelergebnisseDerRisikoanalyse?.massnahmenPruefungen || []).forEach((mp, mIdx) => {
                 if (!String(mp.massnahme || '').trim()) return;
-                checkRow(mp, mp.massnahme, '5.6.2', `bsiAuditReport.vorOrtAudit.risikoanalyseA5.einzelergebnisseDerRisikoanalyse.massnahmenPruefungen[${mIdx}]`, true);
+                const mPath = `bsiAuditReport.vorOrtAudit.risikoanalyseA5.einzelergebnisseDerRisikoanalyse.massnahmenPruefungen[${mIdx}]`;
+                const bew = String(mp.bewertung || '').trim();
+                if (bew && bew !== 'N/A' && !String(mp.auditor || '').trim()) {
+                    issues.push({ severity: 'blocker', subchapter: '5.6.2', path: `${mPath}.auditor`, message: `Auditor(en) fehlt bei "${mp.massnahme}".` });
+                }
+                checkRow(mp, mp.massnahme, '5.6.2', mPath, true);
             });
 
             const ge = String(root.gesamtvotum?.gesamteinschaetzung || '').trim();
-            extractFindingIdsFromText(ge).forEach(id => referenced.add(canonical(id)));
+            extractFindingIdsFromText(ge).forEach(id => {
+                const cid = canonical(id);
+                referenced.add(cid);
+                if (!known.has(cid)) issues.push({ severity: 'blocker', subchapter: '6', path: 'bsiAuditReport.gesamtvotum.gesamteinschaetzung', message: `Referenz ${id} in Kapitel 6 fehlt in Kapitel 7.2.` });
+            });
             if (ge.length < 30) issues.push({ severity: 'blocker', subchapter: '6', path: 'bsiAuditReport.gesamtvotum.gesamteinschaetzung', message: 'Gesamteinschätzung (Kap. 6) fehlt oder zu kurz.' });
             else if (!/[.!?»“)”]\s*$/.test(ge)) issues.push({ severity: 'blocker', subchapter: '6', path: 'bsiAuditReport.gesamtvotum.gesamteinschaetzung', message: 'Gesamteinschätzung (Kap. 6) endet ohne Satzabschlusszeichen.' });
             if (typeof root.gesamtvotum?.votum?.entspricht !== 'boolean') issues.push({ severity: 'blocker', subchapter: '6', path: 'bsiAuditReport.gesamtvotum.votum.entspricht', message: 'Gesamtvotum (Kap. 6) ist nicht ausgewählt.' });
 
-            currentIds.forEach(cid => {
-                if (!referenced.has(cid)) issues.push({ severity: 'blocker', subchapter: '7.2', path: `finding-${cid}`, message: `Aktuelle Feststellung ${cid} wird im Hauptteil nirgends referenziert.` });
+            currentIdDomMap.forEach((rawId, cid) => {
+                if (!referenced.has(cid)) issues.push({ severity: 'blocker', subchapter: '7.2', path: `finding-${rawId}`, message: `Aktuelle Feststellung ${rawId} wird im Hauptteil nirgends referenziert.` });
+            });
+
+            (root.checkerWarnings || []).forEach((cw, cwIdx) => {
+                if (!cw || !cw.needs_human_review) return;
+                const sev = cw.verdict === 'fail' ? 'blocker' : 'warning';
+                const probs = Array.isArray(cw.probleme) ? cw.probleme.slice(0, 3).join('; ') : '';
+                issues.push({
+                    severity: sev,
+                    subchapter: cw.stage || 'QS',
+                    path: `checkerWarning:${cwIdx}`,
+                    message: `Vier-Augen-Prüfung (${cw.verdict || 'offen'}) bei "${cw.task || '?'}"${probs ? `: ${probs}` : ''} (Klick bestätigt manuelle Prüfung).`,
+                });
             });
             return issues;
         }
 
         function jumpToIssuePath(path) {
             if (!path) return;
+            if (path.startsWith('checkerWarning:')) {
+                const idx = Number(path.split(':')[1]);
+                const cw = reportData?.bsiAuditReport?.checkerWarnings?.[idx];
+                if (cw && confirm(`Vier-Augen-Hinweis für "${cw.task || cw.stage}" als manuell geprüft bestätigen und freigeben?`)) {
+                    cw.needs_human_review = false;
+                    markDirty();
+                    refreshValidationPanel();
+                }
+                return;
+            }
             const byFindingRow = document.getElementById(path);
             if (byFindingRow) {
                 byFindingRow.scrollIntoView({ behavior: 'smooth', block: 'center' });

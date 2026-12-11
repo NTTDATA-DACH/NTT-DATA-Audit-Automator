@@ -69,6 +69,7 @@ _FACTUAL_QUESTION_SNIPPETS = (
     'zielobjekte mit einem schutzbedarf "hoch" oder "sehr hoch"',
     "zielobjekte mit einem schutzbedarf „hoch“ oder „sehr hoch“",
     "bewertung des isms mit hilfe eines reifegradmodells",
+    "wurden alle empfehlungen angemessen berücksichtigt",
 )
 
 # Compliance questions with inverted polarity ('Nein' = compliant, 'Ja' = deviation).
@@ -340,8 +341,10 @@ def strip_generated_wording(text: str) -> str:
 
 def is_reference_prose_item(chapter: str, item: Dict[str, Any]) -> bool:
     """True when a prose content item carries audit conclusions/references rather than metadata."""
-    if chapter in ("titlePage", "allgemeines", "erstellungEinesPruefplans", "anhang"):
+    if chapter in ("titlePage", "erstellungEinesPruefplans", "anhang"):
         return False
+    if chapter == "allgemeines":
+        return "findingReferences" in item
     label = str(item.get("label") or "").strip().lower()
     if label.startswith("datum der letzten managementbewertung"):
         return False
@@ -478,8 +481,11 @@ def centralize_findings(report: Dict[str, Any], *, final: bool = True, strict: b
 
     root = report["bsiAuditReport"]
     for chapter, content in root.items():
-        if chapter not in ("titlePage", "allgemeines", "erstellungEinesPruefplans", "anhang"):
+        if chapter not in ("titlePage", "allgemeines", "erstellungEinesPruefplans", "anhang", "checkerWarnings"):
             walk(content, chapter, f"bsiAuditReport.{chapter}")
+    iv_sec = root.get("allgemeines", {}).get("informationsverbund")
+    if isinstance(iv_sec, dict):
+        walk(iv_sec, "allgemeines", "bsiAuditReport.allgemeines.informationsverbund")
     return unresolved
 
 

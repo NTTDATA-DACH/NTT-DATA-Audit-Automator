@@ -121,13 +121,17 @@ async def main_async():
     # Local-file validation and DOCX export work offline with zero GCP credentials!
     if args.validate_report and Path(args.validate_report).is_file():
         import json as _json
+        import sys as _sys
         report = _json.loads(Path(args.validate_report).read_text(encoding='utf-8'))
-        res = validate_bsi_report(report, strict=True)
+        res = validate_bsi_report(report, strict=False)
         print(_json.dumps(res.as_dict(), ensure_ascii=False, indent=2))
+        if not res.ok:
+            _sys.exit(1)
         return
 
     if args.export_docx and Path(args.export_docx).is_file():
         import json as _json
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
         src_path = Path(args.export_docx)
         report = _json.loads(src_path.read_text(encoding='utf-8'))
         out_docx = Path(args.docx_output) if args.docx_output else src_path.with_suffix('.docx')
@@ -145,9 +149,12 @@ async def main_async():
 
     if args.validate_report:
         import json as _json
+        import sys as _sys
         report = await gcs_client.read_json_async(args.validate_report)
-        res = validate_bsi_report(report, strict=True)
+        res = validate_bsi_report(report, strict=False)
         print(_json.dumps(res.as_dict(), ensure_ascii=False, indent=2))
+        if not res.ok:
+            _sys.exit(1)
         return
 
     if args.export_docx:

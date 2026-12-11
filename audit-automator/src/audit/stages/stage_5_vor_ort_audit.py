@@ -338,6 +338,7 @@ class Chapter5Runner:
                 "title": f"Prüfung für Baustein: {baustein_id_full}",
                 "baustein": baustein_id_full,
                 "bezogenAufZielobjekt": zielobjekt_name_from_plan,
+                "zielobjektKuerzel": str(baustein_plan_item.get("Zielobjekt-Kürzel") or "").strip(),
                 "auditiertAm": "",
                 "auditor": lead_auditor,
                 "befragtWurde": "",
@@ -555,6 +556,7 @@ class Chapter5Runner:
         chapter_4_data: Dict[str, Any],
         extracted_data_map: Dict[Tuple[str, str], Dict[str, Any]],
         massnahmen: List[Dict[str, Any]],
+        lead_auditor: str = "",
     ) -> Dict[str, Any]:
         """
         Generates the checklist for risk analysis measures (5.6.2) based on the measures
@@ -615,6 +617,9 @@ class Chapter5Runner:
             massnahmen_pruefungen_list.append({
                 "massnahme": row.get("Maßnahme", "N/A"),
                 "zielobjekt": row.get("Zielobjekt", "N/A"),
+                "auditiertAm": "",
+                "auditor": lead_auditor,
+                "befragtWurde": "",
                 "bewertung": bewertung,
                 "dokuAntragsteller": doku,
                 "pruefmethode": { "D": False, "I": False, "C": False, "S": False, "A": False, "B": False },
@@ -915,7 +920,9 @@ class Chapter5Runner:
             chapter_4_data, extracted_check_data_map, lead_auditor=lead_auditor
         )
         massnahmen = await self._risikoanalyse_massnahmen()
-        risiko_result = self._generate_risikoanalyse_checklist(chapter_4_data, extracted_check_data_map, massnahmen or [])
+        risiko_result = self._generate_risikoanalyse_checklist(
+            chapter_4_data, extracted_check_data_map, massnahmen or [], lead_auditor=lead_auditor
+        )
         zusammenfassung = await self._generate_risikoanalyse_zusammenfassung(chapter_4_data, extracted_check_data_map, massnahmen)
         risiko_result["risikoanalyseA5"].update(zusammenfassung)
         risiko_result["risikoanalyseA5"]["ergebnisDerRisikoanalyse"] = {

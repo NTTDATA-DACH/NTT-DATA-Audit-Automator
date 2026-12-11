@@ -19,7 +19,7 @@ from src.audit.stages.stage_5_vor_ort_audit import Chapter5Runner
 from src.audit.stages.stage_7_anhang import Chapter7Runner
 from src.audit.stages.stage_gs_check_extraction import GrundschutzCheckExtractionRunner
 from src.audit.staleness import stale_inputs
-from src.audit.finding_sources import section_number, source_key
+from src.audit.finding_sources import format_finding_description, section_number, source_key
 
 class AuditController:
     """Orchestrates the entire staged audit process with lazy initialization of runners."""
@@ -98,13 +98,9 @@ class AuditController:
             logging.warning(f"Finding from {stage_name} has an unusable category {category!r}; recording it as 'AG'.")
             category = "AG"
         logging.info(f"Collected new finding from {stage_name}: {category}")
-        description = str(finding.get("description") or "").strip()
-        source_ref = str(finding.get("source_ref") or "").strip()
-        if source_ref and source_ref not in description:
-            description = f"{description} (Fundstelle: {source_ref})"
         return {
             "category": category,
-            "description": description,
+            "description": format_finding_description(finding),
             "source_chapter": section_number(stage_name, key_path),
             "stage": stage_name,
             "source_key": source_key(key_path),
@@ -300,24 +296,26 @@ class AuditController:
         await self.run_single_stage("Grundschutz-Check-Extraction", force_overwrite=force_overwrite)
         logging.info("Completed pre-processing.")
 
-        # Step 1: Run initial independent stages in parallel.
-        initial_parallel_stages = ["Scan-Report", "Chapter-1", "Chapter-3", "Chapter-7"]
-        logging.info(f"Step 1: Starting parallel execution for initial stages: {initial_parallel_stages}")
-        # Fail-fast (MAX-7): later steps (Chapter-4/5) depend on these stages' persisted
-        # output, so if one fails the run cannot produce a valid report. Surface the error
-        # immediately rather than masking it and proceeding into dependent stages.
+        # Step 1a: Run Scan-Report first (in parallel with Chapter-3, which does not depend on it)
+        # so Chapter-1 (1.4 scope anchor + 5.2 synthesis), Chapter-7 (7.1 previous-report diff),
+        # and Chapter-5 (lead auditor prefill) always read the fresh Scan-Report output rather
+        # than racing it and seeing NotFound or stale pre-overwrite data.
+        logging.info("Step 1a: Running 'Scan-Report' and 'Chapter-3' in parallel...")
         await asyncio.gather(
-            *(self.run_single_stage(stage_name, force_overwrite=force_overwrite) for stage_name in initial_parallel_stages)
+            self.run_single_stage("Scan-Report", force_overwrite=force_overwrite),
+            self.run_single_stage("Chapter-3", force_overwrite=force_overwrite),
         )
-        logging.info("Completed initial parallel stages.")
 
-        # Step 2: Run Chapter 4, which depends on Chapter 3's ground-truth map.
-        logging.info("Step 2: Running stage Chapter-4...")
-        await self.run_single_stage("Chapter-4", force_overwrite=force_overwrite)
-        logging.info("Completed stage Chapter-4.")
+        # Step 1b: Run Chapter-1, Chapter-4, and Chapter-7 in parallel (all prerequisites ready).
+        follow_stages = ["Chapter-1", "Chapter-4", "Chapter-7"]
+        logging.info(f"Step 1b: Running stages in parallel: {follow_stages}")
+        await asyncio.gather(
+            *(self.run_single_stage(stage_name, force_overwrite=force_overwrite) for stage_name in follow_stages)
+        )
+        logging.info("Completed Chapters 1, 3, 4, 7 and Scan-Report.")
 
-        # Step 3: Run Chapter 5, which depends on Chapter 4's plan and Chapter 3's data.
-        logging.info("Step 3: Running stage Chapter-5...")
+        # Step 2: Run Chapter 5, which depends on Chapter 4's plan, Chapter 3's data, and Scan-Report.
+        logging.info("Step 2: Running stage Chapter-5...")
         await self.run_single_stage("Chapter-5", force_overwrite=force_overwrite)
         logging.info("Completed stage Chapter-5.")
         

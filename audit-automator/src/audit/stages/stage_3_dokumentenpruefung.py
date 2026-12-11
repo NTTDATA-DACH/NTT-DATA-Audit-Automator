@@ -42,6 +42,7 @@ class Chapter3Runner:
     # not delivered is recorded as null ("N/A"), like the unticked box in the Muster, never
     # as a Ja/Nein the model had no basis for.
     OPTIONAL_ANSWERS = {
+        "bereinigterNetzplan": ((0, "Netzplan"), (1, "Netzplan")),
         "stichprobenDokuStrukturanalyse": ((0, "Netzplan"),),
         "schutzbedarfKommunikationsverbindungen": ((2, "Netzplan"),),
     }
@@ -562,6 +563,13 @@ class Chapter3Runner:
             processed_results.extend(results)
             for res in results:
                 aggregated_results.update(res)
+
+        # Cross-section gate: if 3.6.2 Q1 says no custom Bausteine exist, 3.7 Q2 (Optional: custom
+        # Bausteine in Risikoanalyse) is not applicable (`None`), avoiding a contradictory tick.
+        b_custom = (aggregated_results.get("benutzerdefinierteBausteine") or {}).get("answers")
+        r_a5 = (aggregated_results.get("risikoanalyseA5") or {}).get("answers")
+        if isinstance(b_custom, list) and b_custom and b_custom[0] is False and isinstance(r_a5, list) and len(r_a5) >= 2:
+            r_a5[1] = None
 
         if summary_tasks:
             summary_coroutines = [

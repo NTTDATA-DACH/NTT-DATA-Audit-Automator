@@ -367,9 +367,9 @@ def test_err_008_onsite_checklist_consistency_and_mirroring():
     codes = {i.code for i in pre.blockers}
     assert "MISSING_AUDITOR" in codes and "UNRESOLVED_CROSS_REF" in codes
 
-    # Enrichment resolves both deterministically and is idempotent on a second run.
+    # Enrichment resolves both deterministically (prefilling auditor on both 5.5.2 and 5.6.2) and is idempotent.
     counts1 = enrich_on_site_consistency(rep)
-    assert counts1["auditor_prefilled"] == 1
+    assert counts1["auditor_prefilled"] == 2
     assert counts1["mirrored_552_to_562"] == 1
     counts2 = enrich_on_site_consistency(rep)
     assert counts2 == {"auditor_prefilled": 0, "mirrored_552_to_562": 0, "derived_561_q2": 0}
@@ -403,19 +403,34 @@ def test_err_009_unanswered_561_q2_derivation_and_chapter6_sentence_gate():
     assert "UNANSWERED_QUESTION" in codes
     assert "INCOMPLETE_GESAMTEINSCHAETZUNG" in codes
 
-    # Once 5.6.2 is verified on-site with a divergence (`Ja` -> `Teilweise umgesetzt`), 5.6.1 Q2 derives `False`!
+    # Once 5.6.2 is verified on-site with a divergence (`Ja` -> `Teilweise umgesetzt`) and carries an AG,
+    # 5.6.1 Q2 derives `False` AND `validate_bsi_report` accepts the 5.6.2 AG as backing 5.6.1 Q2!
+    rep["bsiAuditReport"]["gesamtvotum"]["gesamteinschaetzung"] = (
+        "Das ISMS ist wirksam eingerichtet und erfüllt die Anforderungen."
+    )
+    rep["bsiAuditReport"]["anhang"]["abweichungenUndEmpfehlungen"]["geringfuegigeAbweichungen"]["table"]["rows"] = [{
+        "Nummer": "AG-01",
+        "Beschreibung der Abweichung": "Maßnahme nur teilweise umgesetzt.",
+        "Quelle (Kapitel)": "5.6.2",
+        "Behebungsfrist": "30 Tage nach Audit",
+        "Status": "Offen",
+    }]
     rep["bsiAuditReport"]["vorOrtAudit"]["risikoanalyseA5"]["einzelergebnisseDerRisikoanalyse"]["massnahmenPruefungen"] = [{
         "massnahme": "APP.5.2.A17 Verschlüsselung",
         "zielobjekt": "AE-002",
+        "auditiertAm": "10.11.2026",
+        "auditor": "Max Mustermann",
+        "befragtWurde": "IT-Leitung",
         "bewertung": "Teilweise umgesetzt",
         "dokuAntragsteller": "Umsetzungsstatus: Ja\n\nAktiviert.",
         "pruefmethode": {"D": True, "I": False, "C": True, "S": False, "A": False, "B": False},
         "auditfeststellung": "Nur für externes Gateway aktiviert.",
-        "abweichungen": "",
+        "abweichungen": "AG-01",
     }]
     derived = enrich_on_site_consistency(rep)
     assert derived["derived_561_q2"] == 1
     assert s561[1]["answer"] is False
+    assert validate_bsi_report(rep).ok
 
 
 def test_err_010_chapter_7_1_dedup_metadata_and_previous_diff():
@@ -526,3 +541,229 @@ def test_err_012_static_system_prompt_warm_pool_and_immutable_checker():
     pr_accepted = asyncio.run(proofread_onsite_notes(rep, fake_ai_clean, apply=True))
     assert pr_accepted["changed"] == 1
     assert anf["auditfeststellung"] == "Richtlinie E2-RL04 wurde gezeigt und aktiv gelebt."
+
+
+def test_rd_high_1_generate_report_with_atomic_findings_and_source_ref():
+    """End-to-end: AuditController -> ReportGenerator.assemble_report() succeeds when atomic `findings[]` carry `source_ref` and `title`, and binds Chapter 1.4 findings without orphaning."""
+    import json as _json
+    from google.cloud.exceptions import NotFound
+    from src.audit.report_generator import ReportGenerator
+    from src.constants import ALL_FINDINGS_PATH, RESULTS_BASE, STAGE_RESULTS_PATH
+
+    store = {}
+
+    class _MemGcs:
+        def blob_exists(self, p):
+            return p in store
+
+        def read_json(self, p):
+            if p not in store:
+                raise NotFound(p)
+            return _json.loads(store[p])
+
+        async def read_json_async(self, p):
+            return self.read_json(p)
+
+        def write_json(self, d, p):
+            store[p] = _json.dumps(d, ensure_ascii=False)
+
+        async def write_json_async(self, d, p):
+            self.write_json(d, p)
+
+    gcs = _MemGcs()
+    ctrl = AuditController(
+        config=types.SimpleNamespace(audit_type=AUDIT_TYPE_RE),
+        gcs_client=gcs,
+        ai_client=types.SimpleNamespace(checker_log=[], usage_summary=lambda: ""),
+        rag_client=None,
+    )
+    ch1_out = {
+        "informationsverbund": {
+            "kurzbezeichnung": "IV Test",
+            "kurzbeschreibung": "Geltungsbereich Musterstadt.",
+            "findings": [{"category": "E", "title": "Abgrenzung", "description": "Nebensatz präzisieren.", "source_ref": "A.1.1, S. 2"}],
+        },
+        "audittyp": {"content": AUDIT_TYPE_RE},
+    }
+    ch3_out = {
+        "definitionDesInformationsverbundes": {
+            "answers": [True, True, True],
+            "section_summary": "Alle Zielobjekte sind vollständig erfasst.",
+            "findings": [
+                {"category": "E", "title": "Spalte", "description": "Ansprechpartner ergänzen.", "source_ref": "A.1, Tab. 3"},
+                {"category": "E", "description": "Versionsstand nachtragen.", "source_ref": "A.1, S. 1"},
+            ],
+        }
+    }
+    store[STAGE_RESULTS_PATH.format(stage_name="Chapter-1")] = _json.dumps(ch1_out)
+    store[STAGE_RESULTS_PATH.format(stage_name="Chapter-3")] = _json.dumps(ch3_out)
+    ctrl._save_stage_findings("Chapter-1", ctrl._collect_stage_findings("Chapter-1", ch1_out))
+    ctrl._save_stage_findings("Chapter-3", ctrl._collect_stage_findings("Chapter-3", ch3_out))
+    assert len(_json.loads(store[ALL_FINDINGS_PATH])) == 3
+
+    gen = ReportGenerator(types.SimpleNamespace(audit_type=AUDIT_TYPE_RE), gcs)
+    asyncio.run(gen.assemble_report())
+    saved_reports = [k for k in store if k.startswith(f"{RESULTS_BASE}/report_")]
+    assert len(saved_reports) == 1
+    assembled = _json.loads(store[saved_reports[0]])
+    # Chapter 1.4 finding `E-1` is bound to 1.4 content[1] and Chapter 3.3.1 findings `E-2, E-3` are bound to 3.3.1: zero orphans!
+    issues = validate_bsi_report(assembled).blockers
+    assert not any(i.code in ("ORPHAN_CURRENT_FINDING", "DANGLING_FINDING_REF") for i in issues)
+
+
+def test_rd_high_2_scan_report_runs_before_chapter1_and_chapter7():
+    from src.audit.staleness import STAGE_INPUTS
+    from src.constants import STAGE_RESULTS_PATH
+
+    scan_path = STAGE_RESULTS_PATH.format(stage_name="Scan-Report")
+    assert scan_path in STAGE_INPUTS["Chapter-1"]
+    assert scan_path in STAGE_INPUTS["Chapter-5"]
+    assert scan_path in STAGE_INPUTS["Chapter-7"]
+
+    events = []
+    ctrl = AuditController.__new__(AuditController)
+
+    async def fake_single(stage_name, force_overwrite=False):
+        events.append(("start", stage_name))
+        await asyncio.sleep(0.005 if stage_name == "Scan-Report" else 0)
+        events.append(("end", stage_name))
+        return {}
+
+    ctrl.run_single_stage = fake_single
+    asyncio.run(ctrl.run_all_stages(force_overwrite=True))
+    scan_end = events.index(("end", "Scan-Report"))
+    assert events.index(("start", "Chapter-1")) > scan_end
+    assert events.index(("start", "Chapter-7")) > scan_end
+    assert events.index(("start", "Chapter-5")) > events.index(("end", "Chapter-4"))
+
+
+def test_rd_high_3_4_and_med_1_openxml_schema_order_unique_ids_and_redline_deletes():
+    import re as _re
+    import xml.etree.ElementTree as ET
+
+    rep1 = _make_valid_minimal_report()
+    rep1["bsiAuditReport"]["allgemeines"]["auditteam"]["auditor"]["table"]["rows"] = [
+        {"Name": "Auditor Eins", "Institution": "Prüfstelle A"},
+        {"Name": "Auditor Zwei", "Institution": "Prüfstelle B"},
+    ]
+    rep1["bsiAuditReport"]["anhang"]["abweichungenUndEmpfehlungen"]["empfehlungen"]["table"]["rows"] = [
+        {"Nummer": "E-01", "Beschreibung der Empfehlung": "Zeile A\nZeile B", "Quelle (Kapitel)": "3.3.1", "Behebungsfrist": "N/A", "Status": "Offen"}
+    ]
+    rep1["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]["definitionDesInformationsverbundes"]["content"][3]["findingReferences"] = ["E-01"]
+    rep1["bsiAuditReport"]["dokumentenpruefung"]["strukturanalyseA1"]["definitionDesInformationsverbundes"]["content"][3]["findingText"] = "Hinweis. Empfehlungen: siehe Kapitel 7.2 (E-01)."
+
+    b1 = render_report_docx_bytes(rep1, allow_incomplete=False)
+    with zipfile.ZipFile(io.BytesIO(b1)) as z:
+        for entry in ("word/document.xml", "word/settings.xml", "word/header2.xml", "word/header3.xml"):
+            xml = z.read(entry).decode("utf-8")
+            bound = set(_re.findall(r"\bxmlns:([A-Za-z0-9_.-]+)=", xml))
+            for m in _re.finditer(r':Ignorable="([^"]*)"', xml):
+                assert all(pfx in bound for pfx in m.group(1).split())
+
+        doc_el = ET.fromstring(z.read("word/document.xml"))
+        visible_text = "".join(
+            t.text or "" for t in doc_el.iter("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t")
+        )
+        assert visible_text.count("Klicken Sie hier") == 0
+        assert visible_text.count("Wählen Sie ein Element aus.") == 0
+        assert visible_text.count("Einzelergebnis Baustein 5") == 0
+        assert visible_text.count("Auditor Eins") == 1 and visible_text.count("Auditor Zwei") == 1
+        assert visible_text.count("2026-11-15") == 1
+        sdt_ids = [
+            el.attrib.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val")
+            for el in doc_el.findall(".//{http://schemas.openxmlformats.org/wordprocessingml/2006/main}sdtPr/{http://schemas.openxmlformats.org/wordprocessingml/2006/main}id")
+        ]
+        assert len(sdt_ids) == len(set(sdt_ids))
+        set_el = ET.fromstring(z.read("word/settings.xml"))
+        locals_order = [c.tag.split("}")[-1] for c in set_el]
+        assert locals_order.index("updateFields") < locals_order.index("compat")
+
+    rep2 = _make_valid_minimal_report()
+    b2 = render_report_docx_bytes(rep2, allow_incomplete=False)
+    with tempfile.TemporaryDirectory() as td:
+        red = pathlib.Path(td) / "redline.docx"
+        stats = generate_redline_docx(b1, b2, red)
+        assert stats["deletions"] >= 1
+        with zipfile.ZipFile(red) as zr:
+            rset = ET.fromstring(zr.read("word/settings.xml"))
+            rlocals = [c.tag.split("}")[-1] for c in rset]
+            assert rlocals.index("trackRevisions") < rlocals.index("compat")
+            rxml = zr.read("word/document.xml").decode("utf-8")
+            assert "Zeile A" in rxml and "Zeile B" in rxml and "br" in rxml
+
+
+def test_rd_high_5_6_and_med_2_3_cross_zo_guard_53_previous_and_checker_blocker():
+    rep = _make_valid_minimal_report()
+    # 1. Cross-Zielobjekt guard: SRV-01 in 5.5.2 must NEVER mirror onto SRV-99 in 5.6.2!
+    bp = rep["bsiAuditReport"]["vorOrtAudit"]["verifikationDesITGrundschutzChecks"]["einzelergebnisse"]["bausteinPruefungen"][0]
+    bp["bezogenAufZielobjekt"] = "Fileserver"
+    bp["zielobjektKuerzel"] = "SRV-01"
+    bp["anforderungen"][0]["nummer"] = "SYS.1.1.A10"
+    bp["anforderungen"][0]["auditfeststellung"] = "Auf SRV-01 geprüft."
+
+    rep["bsiAuditReport"]["vorOrtAudit"]["risikoanalyseA5"]["einzelergebnisseDerRisikoanalyse"]["massnahmenPruefungen"] = [{
+        "massnahme": "SYS.1.1.A10 Protokollierung",
+        "zielobjekt": "SRV-99 Datenbankserver",
+        "bewertung": "Umgesetzt",
+        "dokuAntragsteller": "Zielobjekt SRV-01 — Umsetzungsstatus: Ja\n\nOK\n\nZielobjekt SRV-99 — Umsetzungsstatus: Nein\n\nOffen",
+        "pruefmethode": {"D": True, "I": False, "C": False, "S": False, "A": False, "B": False},
+        "auditfeststellung": "",
+        "abweichungen": "",
+    }]
+    counts = enrich_on_site_consistency(rep)
+    assert counts["mirrored_552_to_562"] == 0
+    mp = rep["bsiAuditReport"]["vorOrtAudit"]["risikoanalyseA5"]["einzelergebnisseDerRisikoanalyse"]["massnahmenPruefungen"][0]
+    assert mp["auditfeststellung"] == ""
+
+    # 2. Multi-status dokuAntragsteller (`Ja` + `Nein` -> expected `Teilweise umgesetzt`) + 5.6.2 MISSING_AUDITOR
+    mp["auditfeststellung"] = "Vor Ort geprüft."
+    mp["bewertung"] = "Teilweise umgesetzt"
+    mp["auditor"] = ""
+    codes = {i.code for i in validate_bsi_report(rep).blockers}
+    assert "MISSING_AUDITOR" in codes
+    mp["auditor"] = "Max Mustermann"
+    assert enrich_on_site_consistency(rep)["derived_561_q2"] == 0  # already answered in minimal report
+    rep["bsiAuditReport"]["vorOrtAudit"]["risikoanalyseA5"]["zusammenfassungDerRisikoanalyse"]["content"][1]["answer"] = None
+    enrich_on_site_consistency(rep)
+    assert rep["bsiAuditReport"]["vorOrtAudit"]["risikoanalyseA5"]["zusammenfassungDerRisikoanalyse"]["content"][1]["answer"] is True
+
+    # 3. Chapter 5.3 with open previous `E` (`Q3 = False`) and open previous `AG` (`Q2 = False`) passes validation!
+    rep["bsiAuditReport"]["anhang"]["abweichungenUndEmpfehlungen"]["geringfuegigeAbweichungen"]["table"]["rows"] = [{
+        "Nummer": "AG-85",
+        "Beschreibung der Abweichung": "Altlast.",
+        "Quelle (Kapitel)": "Previous Audit (3.3)",
+        "Behebungsfrist": "30 Tage",
+        "Status": "Offen",
+    }]
+    s53 = rep["bsiAuditReport"]["vorOrtAudit"]["behebungAbweichungen"]["content"]
+    s53[0]["answer"] = True
+    s53[1]["answer"] = False
+    s53[2]["answer"] = False
+    s53[3]["findingText"] = "Noch offene Abweichungen des vorherigen Audits: AG-85 (Offen). Abweichungen: siehe Kapitel 7.2 (AG-85)."
+    assert validate_bsi_report(rep).ok
+
+    # 4. Duplicate Chapter 7.2 ID and failed Checker `needs_human_review` block submission!
+    rep["bsiAuditReport"]["anhang"]["abweichungenUndEmpfehlungen"]["geringfuegigeAbweichungen"]["table"]["rows"].append({
+        "Nummer": "AG-85",
+        "Beschreibung der Abweichung": "Kollision.",
+        "Quelle (Kapitel)": "Previous Audit (3.4)",
+        "Behebungsfrist": "30 Tage",
+        "Status": "Offen",
+    })
+    rep["bsiAuditReport"]["checkerWarnings"] = [{
+        "stage": "Chapter-3",
+        "task": "Chapter-3: leitlinie",
+        "verdict": "fail",
+        "probleme": ["Unbelegte Behauptung"],
+        "needs_human_review": True,
+    }]
+    final_codes = {i.code for i in validate_bsi_report(rep).blockers}
+    assert "DUPLICATE_CHAPTER7_ID" in final_codes
+    assert "CHECKER_HUMAN_REVIEW_REQUIRED" in final_codes
+
+    # 5. HTML editor uses safe DOM creation without innerHTML JSON interpolation.
+    editor_html = (pathlib.Path(__file__).resolve().parents[2] / "report_editor.html").read_text(encoding="utf-8")
+    assert "chapterDiv.innerHTML +=" not in editor_html
+    assert "sectionDiv.innerHTML +=" not in editor_html
+    assert "finding-${rawId}" in editor_html
+

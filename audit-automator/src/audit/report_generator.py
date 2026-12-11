@@ -13,12 +13,13 @@ from src.clients.gcs_client import GcsClient
 from src.constants import (
     ALL_FINDINGS_PATH,
     CERTIFICATION_AUDIT_TYPES,
+    CHECKER_LOG_PATH,
     REPORT_SCHEMA_PATH,
     RESULTS_BASE,
     STAGE_RESULTS_PATH,
 )
 from src.audit.staleness import stale_inputs
-from src.audit.finding_sources import CHAPTER_3_SUMMARY_SCOPES
+from src.audit.finding_sources import CHAPTER_3_SUMMARY_SCOPES, format_finding_description
 from src.audit.report_references import (
     attach_summary_references,
     centralize_findings,
@@ -219,6 +220,7 @@ class ReportGenerator:
         all_findings = self._load_all_findings()
         self._finding_index = self._index_findings(all_findings)
         self._populate_chapter_7_findings(report, all_findings)
+        self._attach_checker_warnings(report)
 
         # Fast structural gate, then full JSON Schema validation (see the two
         # helpers below). Either failing means the report is not saved.
@@ -367,6 +369,18 @@ class ReportGenerator:
             logging.warning("Central findings file not found. Chapter 7.2 will be empty.")
             return None
 
+    def _attach_checker_warnings(self, report: Dict[str, Any]) -> None:
+        """Propagate `needs_human_review=True` verdicts from `checker_log.json` onto `bsiAuditReport`."""
+        try:
+            if not hasattr(self.gcs_client, "read_json"):
+                return
+            entries = self.gcs_client.read_json(CHECKER_LOG_PATH)
+            flagged = [e for e in (entries or []) if isinstance(e, dict) and e.get("needs_human_review")]
+            if flagged:
+                report["bsiAuditReport"]["checkerWarnings"] = flagged
+        except Exception:
+            return
+
     @staticmethod
     def _index_findings(all_findings: Optional[List[Dict[str, Any]]]) -> Dict[Tuple[str, str], List[Dict[str, Any]]]:
         index: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
@@ -432,6 +446,19 @@ class ReportGenerator:
             ),
         ]
         known_ids = set(finding_entries(report, final=False))
+        # Bind Chapter 1.4 (`informationsverbund`) findings onto `1.4 content[1]` so they never orphan.
+        ch1_iv_findings = [
+            str(entry["id"])
+            for entry in finding_index.get(("Chapter-1", "informationsverbund"), [])
+            if entry.get("id")
+        ]
+        if ch1_iv_findings:
+            iv_content = self._ensure_list_path_exists(
+                report, "bsiAuditReport.allgemeines.informationsverbund.content", min_length=2
+            )
+            if len(iv_content) >= 2 and isinstance(iv_content[1], dict):
+                attach_summary_references(iv_content[1], ch1_iv_findings, known_ids)
+
         for summary_path, sources in summary_bindings:
             scoped_ids: List[str] = []
             for src in sources:
@@ -451,7 +478,7 @@ class ReportGenerator:
 
     @staticmethod
     def _finding_text(finding: Dict[str, Any]) -> str:
-        return f"[{finding.get('category')}] {finding.get('description')}"
+        return f"[{finding.get('category')}] {format_finding_description(finding)}"
 
     @staticmethod
     def _write_finding_items(content_list: List[Dict[str, Any]], texts: List[str]) -> None:

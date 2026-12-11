@@ -8,7 +8,10 @@
       "type": "array",
       "description": "An array of 6 boolean answers, one for each question asked. The order must be preserved.",
       "items": {
-        "type": "boolean"
+        "anyOf": [
+          { "type": "boolean" },
+          { "type": "null" }
+        ]
       },
       "minItems": 6,
       "maxItems": 6

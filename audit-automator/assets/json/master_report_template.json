@@ -644,6 +644,9 @@
               {
                 "massnahme": "",
                 "zielobjekt": "",
+                "auditiertAm": "",
+                "auditor": "",
+                "befragtWurde": "",
                 "bewertung": "",
                 "dokuAntragsteller": "",
                 "pruefmethode": { "D": false, "I": false, "C": false, "S": false, "A": false, "B": false },

@@ -72,6 +72,7 @@ from src.clients.ai_client import AiClient, current_stage
 from src.clients.gcs_client import GcsClient
 from src.config import AppConfig
 from src.constants import (
+    CHECKER_LOG_PATH,
     FINAL_REPORT_SUFFIX,
     FINALIZER_BASE,
     FINALIZER_CONFIDENCE_THRESHOLD,
@@ -1116,8 +1117,11 @@ class ReportFinalizer:
 
         root = report["bsiAuditReport"]
         for chapter, content in root.items():
-            if chapter not in ("titlePage", "allgemeines", "erstellungEinesPruefplans", "anhang"):
+            if chapter not in ("titlePage", "allgemeines", "erstellungEinesPruefplans", "anhang", "checkerWarnings"):
                 walk(content, f"bsiAuditReport.{chapter}", chapter)
+        iv_sec = root.get("allgemeines", {}).get("informationsverbund")
+        if isinstance(iv_sec, dict):
+            walk(iv_sec, "bsiAuditReport.allgemeines.informationsverbund", "allgemeines")
 
         # Grundsatz 5: a section's Ja/Nein follows the category of its findings. Once every
         # reference carries its final number:
@@ -1221,7 +1225,11 @@ class ReportFinalizer:
             elif item.get("type") == "finding" and not str(item.get("findingText") or "").strip():
                 parts = []
                 if open_dev:
-                    parts.append(f"Noch offene Abweichungen des vorherigen Audits: {listed(open_dev)}.")
+                    dev_ids = [self._final_id_of(findings_by_key, f.key) for f in open_dev]
+                    parts.append(
+                        f"Noch offene Abweichungen des vorherigen Audits: {listed(open_dev)}. "
+                        f"Abweichungen: siehe Kapitel 7.2 ({', '.join(dev_ids)})."
+                    )
                 if open_rec:
                     parts.append(f"Noch nicht abschließend berücksichtigte Empfehlungen des vorherigen Audits: {listed(open_rec)}.")
                 if not parts and previous:
@@ -1318,6 +1326,14 @@ class ReportFinalizer:
         # auditor resolves it in the editor. Everything else has to be consistent.
         centralize_findings(report, strict=False)
         reference_warnings = validate_report_references(report, allow_unresolved=True) + count_notes
+        stage_checker_entries = [e for e in self.ai_client.checker_log if e.get("stage") == STAGE_NAME]
+        flagged_checker = [e for e in stage_checker_entries if e.get("needs_human_review")]
+        if flagged_checker:
+            existing_cw = list(report["bsiAuditReport"].get("checkerWarnings") or [])
+            report["bsiAuditReport"]["checkerWarnings"] = [
+                *(w for w in existing_cw if isinstance(w, dict) and w.get("stage") != STAGE_NAME),
+                *flagged_checker,
+            ]
         validation = validate_bsi_report(report, strict=False)
         if validation.blockers:
             logging.warning(
@@ -1447,4 +1463,17 @@ class ReportFinalizer:
         validate_report_references(report, allow_unresolved=True)
         await self.gcs_client.write_json_async(report, output_path)
         logging.info(f"Final report saved to {output_path}")
+
+        # Persist Finalize-Report checker verdicts to CHECKER_LOG_PATH and log token/cache summary.
+        stage_verdicts = [e for e in self.ai_client.checker_log if e.get("stage") == STAGE_NAME]
+        if stage_verdicts:
+            try:
+                existing_log = await self.gcs_client.read_json_async(CHECKER_LOG_PATH)
+            except Exception:
+                existing_log = []
+            merged_log = [e for e in (existing_log or []) if isinstance(e, dict) and e.get("stage") != STAGE_NAME] + stage_verdicts
+            await self.gcs_client.write_json_async(merged_log, CHECKER_LOG_PATH)
+            self.ai_client.checker_log[:] = [e for e in self.ai_client.checker_log if e.get("stage") != STAGE_NAME]
+        if hasattr(self.ai_client, "usage_summary"):
+            logging.info(self.ai_client.usage_summary())
         return output_path

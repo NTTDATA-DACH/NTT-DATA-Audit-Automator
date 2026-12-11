@@ -439,16 +439,23 @@ class AiClient:
     async def run_pool(
         items: Iterable[Any],
         worker_fn: Callable[[Any], Awaitable[Any]],
+        *,
+        return_exceptions: bool = False,
     ) -> List[Any]:
         """Warm-then-fan-out async pool: run item 0 alone so the implicit prefix cache exists,
         then execute items 1..N-1 concurrently and return results in exact input order."""
         seq = list(items)
         if not seq:
             return []
-        first = await worker_fn(seq[0])
+        try:
+            first = await worker_fn(seq[0])
+        except Exception as exc:  # noqa: BLE001 — returned in-place when return_exceptions=True
+            if not return_exceptions:
+                raise
+            first = exc
         if len(seq) == 1:
             return [first]
-        rest = await asyncio.gather(*(worker_fn(item) for item in seq[1:]))
+        rest = await asyncio.gather(*(worker_fn(item) for item in seq[1:]), return_exceptions=return_exceptions)
         return [first, *rest]
 
     # ------------------------------------------------------------------ retry helper
