@@ -26,18 +26,18 @@ The audit process and resulting report must be based on two key documents:
 
 **3. Gemini Model and API Interaction**
 
-*   **Model Configuration:** one model id lives in `src/constants.py` (`GEMINI_MODEL`, default `gemini-4-argon`, overridable per environment as a rollback lever); there is no hardcoded model anywhere else and no second model. Cost and quality are set per call by the thinking level and the output budget:
-    *   **Document reasoning (the maker):** `THINKING_LEVEL`, default `medium`.
-    *   **Bulk extraction in the AI refiner:** `CHUNK_THINKING_LEVEL`, default `low`; a failed chunk is retried at the full `THINKING_LEVEL` on the same model.
-    *   **Checker:** `CHECKER_THINKING_LEVEL`, default `high` — the second opinion in the maker/checker pass.
+*   **Model Configuration:** two Gemini 4 role ids live in `src/constants.py`: `GEMINI_MODEL` (`gemini-4-hydrogen`, worker) and `GEMINI_JUDGE_MODEL` (`gemini-4-neon`, judge):
+    *   **Document reasoning (the maker):** `THINKING_LEVEL`, default `medium` on `GEMINI_MODEL`.
+    *   **Bulk extraction in the AI refiner:** `CHUNK_THINKING_LEVEL`, default `low` on `GEMINI_MODEL`.
+    *   **Checker & Finalizer judgment:** `CHECKER_THINKING_LEVEL`, default `high` on `GEMINI_JUDGE_MODEL`.
 *   **Generation config** (one place: `AiClient._build_generation_config`):
-    *   **No sampling parameters.** `temperature`/`top_p`/`top_k` are ignored by Argon, `candidate_count` and the penalties return 400; determinism is prompt + schema.
-    *   **Thinking level:** `low`/`medium`/`high`. Legacy names `minimal`/`off` map to `low`, `max` to `high` (Argon returns 400 for them and for `thinking_budget`); anything else is a config error.
-    *   **Output budget:** `MAX_OUTPUT_TOKENS`, default 65,536, counts thinking and answer. The client refuses values below 32,768; above 65,536 the SDK (`google-genai>=2.30.1`) continues the answer in 64K hops (`automatic_continuation`), each hop may run up to 20 minutes (client timeout).
+    *   **No sampling parameters.** `temperature`/`top_p`/`top_k` are ignored by Gemini 4, `candidate_count` and the penalties return 400; determinism is prompt + schema.
+    *   **Thinking level:** `low`/`medium`/`high`/`xhigh`. Legacy names map cleanly without 400s.
+    *   **Output budget:** `MAX_OUTPUT_TOKENS`, default 65,536, counts thinking and answer. The client refuses values below 32,768; above 65,536 the SDK (`google-genai>=2.34.0,<4`) continues the answer in 64K hops (`automatic_continuation` on `v1beta1`), each hop may run up to 20 minutes (client timeout).
     *   **Structured output:** the task's JSON Schema goes to `response_json_schema`.
 *   **Robustness:** all API calls go through an asynchronous, semaphore-limited wrapper with an exponential-backoff retry loop (5 attempts, transient errors and unparseable output only; 400/401/403/404 raise at once). The semaphore guards the in-flight call only, not the backoff sleep.
 *   **Document formats:** the model gets PDFs as file parts and spreadsheets as rendered row text; a spreadsheet replaces a PDF of the same name, other office formats are skipped, and the per-category decision is logged and saved as `document_inventory.json`. A Grundschutz-Check delivered as spreadsheet bypasses Document AI and the refiner entirely (`sheet_parser.py`).
-*   **Implicit caching:** Argon has no explicit context cache (`caches.create` is a 400). A request whose prefix repeats a recent request's prefix of at least 6,144 tokens is discounted by about 95 % for 15–20 minutes, so the client sends the persona and the documents first and the varying prompt last — maker and checker, and the Chapter-3 subchapters on the same set, share the discount. Every call logs its input/cached/thinking/output tokens and finish reason.
+*   **Implicit caching:** Gemini 4 has no explicit context cache (`caches.create` is a 400). A request whose prefix repeats a recent request's prefix of at least 4,096 tokens on the same model is discounted by about 95 %, so `AiClient` keeps `system_instruction` 100 % static, sends documents ahead of the varying prompt, warms shared prefixes before concurrent fan-out (`run_pool`), and logs per-model hit rates via `usage_report()`.
 *   **Batch tier:** the AI refiner sends all open chunks as one batch job (half price). After `BATCH_DEADLINE_S` (300 s) the job is cancelled, delivered results are kept, and the rest runs as standard calls. A rerun reads the job folder under `output/temp/batch/` first.
 *   **Maker/checker:** every answer that reaches the report or produces a finding is re-judged by a second call against the same source documents (`ENABLE_MAKER_CHECKER`, default on). Verdicts land in `output/intermediate/checker_log.json`.
 *   **Requirement catalog:** the BSI Kompendium (Edition 2023) is generated from the sha256-pinned official BSI XML at build time (`python -m src.tools.build_bsi_catalog`) and committed as `assets/json/bsi_kompendium_ed2023.json`. The runtime reads only that JSON — no network, no XML parser in the image.
@@ -115,13 +115,14 @@ This is a critical architectural pattern for ensuring reliability.
 | `GCP_PROJECT_ID` | Yes | Terraform | The Google Cloud Project ID. |
 | `BUCKET_NAME` | Yes | Terraform | The GCS bucket for all I/O operations. |
 | `DOC_AI_PROCESSOR_NAME` | Yes | Terraform | Full resource name of the Document AI Layout Parser (its location is derived from this name). |
-| `AUDIT_TYPE` | Yes | User Input | Specifies the audit type (e.g., "Zertifizierungsaudit"). |
+| `AUDIT_TYPE` | Yes | User Input | Specifies the audit type (`Erst-Zertifizierung`, `Re-Zertifizierung`, `1. Überwachungsaudit`, `2. Überwachungsaudit`). |
 | `SOURCE_PREFIX` | Yes | Script | GCS prefix for source documents (e.g., `source_documents/`). |
 | `OUTPUT_PREFIX` | Yes | Script | GCS prefix for generated files (e.g., `output/`). |
 | `TEST` | No | User Input | `"true"` enables test mode (caps context files per call). Defaults to `false`. |
 | `MAX_CONCURRENT_AI_REQUESTS` | No | Script | Concurrent Gemini calls. Defaults to 5. |
-| `GEMINI_MODEL` | No | Env | The one model for every call. Defaults to `gemini-4-argon`. |
-| `THINKING_LEVEL` | No | Env | `low`/`medium`/`high` for document reasoning. Defaults to `medium` (legacy `minimal`/`off` map to `low`, `max` to `high`). |
+| `GEMINI_MODEL` | No | Env | Worker model for extraction, classification, Maker pass. Defaults to `gemini-4-hydrogen`. |
+| `GEMINI_JUDGE_MODEL` | No | Env | Judge model for Checker and Finalizer. Defaults to `gemini-4-neon`. |
+| `THINKING_LEVEL` | No | Env | `low`/`medium`/`high`/`xhigh` for document reasoning. Defaults to `medium`. |
 | `CHUNK_THINKING_LEVEL` | No | Env | Thinking level of the bulk extraction. Defaults to `low`. |
 | `CHECKER_THINKING_LEVEL` | No | Env | Thinking level of the maker/checker second opinion. Defaults to `high`. |
 | `MAX_OUTPUT_TOKENS` | No | Env | Thinking + answer budget per call. Defaults to `65536`; below `32768` the client refuses to start. |

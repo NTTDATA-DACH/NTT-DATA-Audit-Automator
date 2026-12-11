@@ -118,3 +118,19 @@ def section_number(stage_name: str, key_path: Iterable[str]) -> str:
 def source_key(key_path: Iterable[str]) -> str:
     """The dotted key path of a section in its stage result, as stored with the finding."""
     return ".".join(key_path)
+
+
+def format_finding_description(finding: Dict[str, Any]) -> str:
+    """Canonical Chapter 7.2 description string, folding in optional `title` and `source_ref` once.
+
+    Shared by `AuditController._process_new_finding` and `ReportGenerator._finding_text` so
+    `all_findings.json` and section-level provenance binding always compare identical strings.
+    """
+    description = str(finding.get("description") or "").strip()
+    title = str(finding.get("title") or "").strip()
+    source_ref = str(finding.get("source_ref") or "").strip()
+    if title and title.casefold() not in description.casefold():
+        description = f"{title}: {description}" if description else title
+    if source_ref and source_ref not in description:
+        description = f"{description} (Fundstelle: {source_ref})" if description else f"Fundstelle: {source_ref}"
+    return description

@@ -95,6 +95,44 @@
         "category",
         "description"
       ]
+    },
+    "findings": {
+      "type": "array",
+      "description": "Atomic list of distinct deficiencies for this section (empty array when everything is 'OK'). Emit one entry per independent Sachverhalt instead of bundling multiple issues into a collective finding.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "category": {
+            "type": "string",
+            "description": "Category of this individual finding: 'AG', 'AS', or 'E'.",
+            "enum": [
+              "AG",
+              "AS",
+              "E"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "description": "Short topic label for this atomic finding."
+          },
+          "description": {
+            "type": "string",
+            "description": "Detailed, evidence-based German description with document reference and remedy exclusively for Chapter 7.2."
+          },
+          "source_ref": {
+            "type": "string",
+            "description": "Exact document and section/table/page reference."
+          }
+        },
+        "required": [
+          "category",
+          "description"
+        ]
+      }
+    },
+    "section_summary": {
+      "type": "string",
+      "description": "Concise, unambiguous German assessment for the chapter's 'Feststellung:' field without repeating Chapter 7.2 remedies and without vague quantifiers such as 'die wesentlichen ...' or 'im Wesentlichen'."
     }
   },
   "required": [

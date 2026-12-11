@@ -12,11 +12,19 @@ from typing import Any, Dict, List, Tuple
 
 from src.constants import EXTRACTED_CHECK_DATA_PATH, GROUND_TRUTH_MAP_PATH, STAGE_RESULTS_PATH
 
+_SCAN_REPORT_RESULT = STAGE_RESULTS_PATH.format(stage_name="Scan-Report")
+
 # The intermediate files each stage result is computed from.
 STAGE_INPUTS: Dict[str, Tuple[str, ...]] = {
+    "Chapter-1": (_SCAN_REPORT_RESULT,),
     "Chapter-3": (EXTRACTED_CHECK_DATA_PATH, GROUND_TRUTH_MAP_PATH),
     "Chapter-4": (GROUND_TRUTH_MAP_PATH,),
-    "Chapter-5": (EXTRACTED_CHECK_DATA_PATH, STAGE_RESULTS_PATH.format(stage_name="Chapter-4")),
+    "Chapter-5": (
+        EXTRACTED_CHECK_DATA_PATH,
+        STAGE_RESULTS_PATH.format(stage_name="Chapter-4"),
+        _SCAN_REPORT_RESULT,
+    ),
+    "Chapter-7": (_SCAN_REPORT_RESULT,),
 }
 
 

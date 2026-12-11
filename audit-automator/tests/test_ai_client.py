@@ -16,7 +16,10 @@ import pytest
 
 pytest.importorskip("google.genai")
 
-import httpx
+try:
+    import httpx2 as httpx
+except ImportError:
+    import httpx  # type: ignore[no-redef]
 from google.genai import errors as genai_errors
 
 from src.clients import ai_client as ai_client_module
@@ -120,11 +123,14 @@ SCHEMA = {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object"
 def _client():
     client = AiClient.__new__(AiClient)
     client.base_system_message = "Du bist ein BSI-Auditor."
-    client.system_message = "Du bist ein BSI-Auditor.\n\nImportant: Today's date is 2026-10-13."
+    client.system_message = "Du bist ein BSI-Auditor."
     client.config = types.SimpleNamespace(is_test_mode=False)
-    client.model = "gemini-4-argon"
+    client.model = "gemini-4-hydrogen"
+    client.judge_model = "gemini-4-neon"
+    client.models = {"worker": "gemini-4-hydrogen", "judge": "gemini-4-neon"}
     client.semaphore = asyncio.Semaphore(1)
     client.usage_totals = defaultdict(int)
+    client.usage_by_model = {}
     client.batch_enabled = False
     client.gcs_client = None
     return client
@@ -177,13 +183,14 @@ def test_generation_config_takes_a_per_call_thinking_level():
 
 
 def test_legacy_thinking_names_are_mapped_and_unknown_ones_raise():
-    """'minimal', 'off' and thinking_budget are a 400 on Argon; a migrated .env must not 400 the run."""
+    """Legacy Flash/Pro thinking names from older .env files map cleanly instead of failing."""
     legacy_flash_name = "mini" + "mal"  # spelled apart so the migration lint does not flag a 400 here
     assert AiClient._resolve_thinking_level(legacy_flash_name) == "low"
     assert AiClient._resolve_thinking_level("off") == "low"
-    assert AiClient._resolve_thinking_level("max") == "high"
+    assert AiClient._resolve_thinking_level("max") == "xhigh"
+    assert AiClient._resolve_thinking_level("xhigh", model="gemini-4-carbon") == "high"
     assert AiClient._resolve_thinking_level(" High ") == "high"
-    with pytest.raises(ValueError, match="use low, medium or high"):
+    with pytest.raises(ValueError, match="unknown for"):
         AiClient._resolve_thinking_level("ultra")
     config = _client()._build_generation_config(SCHEMA, thinking_level=legacy_flash_name)
     assert config.thinking_config.thinking_level.value == "LOW"
@@ -249,7 +256,7 @@ def test_transient_error_is_retried_then_succeeds(monkeypatch):
 # Argon caches implicitly by request prefix: the documents must come before the varying
 # prompt, or every call pays for them in full.
 
-def test_documents_precede_the_prompt_and_the_one_model_is_called():
+def test_documents_precede_the_prompt_and_role_selects_the_model():
     client = _client()
     calls = []
 
@@ -262,11 +269,15 @@ def test_documents_precede_the_prompt_and_the_one_model_is_called():
     result = asyncio.run(client.generate_json_response("p", SCHEMA, gcs_uris=uris, request_context_log="t"))
     assert result == {"ok": 1}
     assert len(calls) == 1
-    assert calls[0]["model"] == "gemini-4-argon"
+    assert calls[0]["model"] == "gemini-4-hydrogen"
     contents = calls[0]["contents"]
     assert len(contents) == 3 and contents[-1] == "p"
     assert [part.file_data.file_uri for part in contents[:2]] == uris
-    assert calls[0]["config"].system_instruction  # persona in the config, not in a cache
+    assert calls[0]["config"].system_instruction == "Du bist ein BSI-Auditor."
+    assert "Today's date" not in calls[0]["config"].system_instruction
+
+    asyncio.run(client.generate_json_response("p", SCHEMA, request_context_log="judge-call", role="judge"))
+    assert calls[1]["model"] == "gemini-4-neon"
 
 
 # --- Batch tier --------------------------------------------------------------------

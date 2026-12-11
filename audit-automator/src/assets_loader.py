@@ -8,12 +8,24 @@ means one place decides encoding and error handling — seven near-identical
 """
 import json
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Dict
+
+_PACKAGE_ROOT = Path(__file__).resolve().parent.parent
+
+
+def resolve_asset_path(path: str) -> Path:
+    """Resolve a bundled asset path relative to cwd first, falling back to `audit-automator/`."""
+    candidate = Path(path)
+    if candidate.exists():
+        return candidate
+    rooted = _PACKAGE_ROOT / path
+    return rooted if rooted.exists() else candidate
 
 
 @lru_cache(maxsize=None)
 def _load_cached(path: str) -> str:
-    with open(path, 'r', encoding='utf-8') as f:
+    with open(resolve_asset_path(path), 'r', encoding='utf-8') as f:
         return f.read()
 
 

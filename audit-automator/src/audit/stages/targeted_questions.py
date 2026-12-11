@@ -29,10 +29,20 @@ def record_targeted_answer(
         logging.warning(f"[{question_label}] Malformed AI response: missing/empty 'answers'. Scoring as not fulfilled.")
         findings.append({"category": "AG", "description": f"Die KI-Antwort für '{question_label}' war unvollständig (kein 'answers'-Feld) und wurde als nicht erfüllt gewertet."})
 
+    atomic = [
+        f for f in (res.get("findings") or [])
+        if isinstance(f, dict) and f.get("category") and f.get("category") != "OK"
+    ] if isinstance(res, dict) and isinstance(res.get("findings"), list) else []
     finding = res.get("finding") if isinstance(res, dict) else None
-    if isinstance(finding, dict):
+
+    if atomic:
+        findings.extend(atomic)
+    elif isinstance(finding, dict):
         if finding.get("category", "OK") != "OK":
             findings.append(finding)
+    elif isinstance(res, dict) and isinstance(res.get("findings"), list):
+        # Explicit empty `findings: []` means OK.
+        pass
     else:
         logging.warning(f"[{question_label}] Malformed AI response: missing/invalid 'finding'.")
         findings.append({"category": "AG", "description": f"Die KI-Antwort für '{question_label}' enthielt kein gültiges 'finding'-Objekt."})

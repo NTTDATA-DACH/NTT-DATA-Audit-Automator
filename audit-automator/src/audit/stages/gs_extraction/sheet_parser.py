@@ -47,6 +47,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from src.clients.spreadsheet import cell_text as _cell_text, read_sheet_rows
 from src.constants import INFORMATIONSVERBUND_KUERZEL
 
+from .anforderung_fields import normalize_bsi_id_lead
 from .zielobjekt_index import canonical_kuerzel, normalize_key, zielobjekte_from_anforderungen
 
 # Bump when the parse of the same sheet changes meaning (Zielobjekt identity, fields). The
@@ -54,7 +55,8 @@ from .zielobjekt_index import canonical_kuerzel, normalize_key, zielobjekte_from
 # 3: merge parsed Baustein-to-Zielobjekt mapping into the system structure map and close a
 # requirement's field block at attached Maßnahme boundaries.
 # 4: only a Maßnahme header or a repeated label closes the block; a check date needs a digit.
-SHEET_PARSER_VERSION = 4
+# 5: collapse internal whitespace inside leading Baustein/Anforderung IDs ('OPS. 2 . 3' -> 'OPS.2.3').
+SHEET_PARSER_VERSION = 5
 
 # "ISMS.1.A1  Titel" / "ISMS.1.A1" alone (title in the next cell). Checked before the Baustein
 # pattern, which would otherwise match the "ISMS.1" prefix of a requirement ID.
@@ -220,7 +222,7 @@ def parse_rows(rows: Iterable[Sequence[Any]]) -> Dict[str, Any]:
         nonempty = [t for t in cells if t]
         if not nonempty:
             continue
-        first = nonempty[0]
+        first = normalize_bsi_id_lead(nonempty[0])
         value = nonempty[1] if len(nonempty) > 1 else ""
 
         m = _ANFORDERUNG_RE.match(first)

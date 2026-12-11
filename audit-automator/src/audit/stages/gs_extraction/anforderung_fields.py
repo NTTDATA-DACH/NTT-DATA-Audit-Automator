@@ -8,8 +8,32 @@ and an unparsable date silently became 1970-01-01 — a fabricated "last checked
 than 12 months ago" deviation. Normalise once, here, and compare on the result.
 """
 import logging
+import re
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional
+
+_SPACED_BSI_ID_LEAD_RE = re.compile(
+    r"^\s*(?P<id>[A-Z]{2,6}(?:\s*\.\s*\d+)+(?:\s*\.\s*A\s*\d+)?)(?=$|[\s:\-–,;)\]])"
+)
+
+
+def normalize_bsi_id_lead(text: Any) -> str:
+    """Collapse internal spaces inside a leading BSI Baustein or Anforderung ID ('OPS. 2 . 3' -> 'OPS.2.3')."""
+    raw = str(text or "")
+    m = _SPACED_BSI_ID_LEAD_RE.match(raw)
+    if not m:
+        return raw
+    compact = re.sub(r"\s+", "", m.group("id"))
+    return f"{compact}{raw[m.end('id'):]}"
+
+
+def normalize_baustein_id(value: Any) -> str:
+    """Extract and canonicalise a BSI Baustein ID ('OPS. 2 . 3 Outsourcing' -> 'OPS.2.3')."""
+    lead = normalize_bsi_id_lead(str(value or "").strip())
+    m = re.match(r"^([A-Z]{2,6}(?:\.\d+)+)\b", lead)
+    if m:
+        return m.group(1)
+    return re.sub(r"\s+", "", str(value or "").split(":")[0].split("-")[0]).strip()
 
 # The canonical spellings, as declared in stage_3_6_1_extract_check_data_schema.json.
 STATUS_JA = "Ja"
@@ -88,6 +112,8 @@ def normalize_anforderungen(anforderungen: Iterable[Dict[str, Any]]) -> List[Dic
     items = list(anforderungen)
     unmapped = []
     for anforderung in items:
+        if isinstance(anforderung.get("id"), str):
+            anforderung["id"] = normalize_bsi_id_lead(anforderung["id"].strip()).split()[0]
         raw = anforderung.get("umsetzungsstatus")
         normalized = normalize_status(raw)
         if normalized:

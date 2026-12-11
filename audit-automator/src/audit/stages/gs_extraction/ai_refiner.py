@@ -244,7 +244,7 @@ class AiRefiner:
         logging.info(f"Processing {chunk_info}")
 
         # Two attempts at the bulk thinking level, then two at the full document level. Same
-        # model: on gemini-4-argon the escalation is more thinking, not a second model.
+        # model: on gemini-4-hydrogen the escalation is more thinking, not a second model.
         bulk_result = await self._try_level_with_retries(
             thinking_level=CHUNK_THINKING_LEVEL,
             prompt=prompt,

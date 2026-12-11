@@ -153,6 +153,18 @@
                     }
                 }
             }
+        },
+        "informationsverbund": {
+            "type": "object",
+            "description": "Chapter 1.4 scope name and scope summary extracted from the previous audit report.",
+            "properties": {
+                "kurzbezeichnung": { "type": "string" },
+                "kurzbeschreibung": { "type": "string" }
+            }
+        },
+        "vorzertifikatGueltigBis": {
+            "type": "string",
+            "description": "Expiry date of the previous certificate if stated in the previous report (DD.MM.YYYY or YYYY-MM-DD, else empty string)."
         }
     },
     "required": ["versionshistorie", "auditierteInstitution", "auditteam"]

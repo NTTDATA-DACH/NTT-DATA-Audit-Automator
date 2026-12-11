@@ -23,6 +23,20 @@
         },
         "required": ["category", "nummer", "beschreibung"]
       }
+    },
+    "previous_referenzdokumente": {
+      "type": "array",
+      "description": "Rows extracted from Chapter 7.1 (Referenzdokumente) of the previous audit report for version/change comparison.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "nummer": { "type": "string" },
+          "kurzbezeichnung": { "type": "string" },
+          "dateiname": { "type": "string" },
+          "version_datum": { "type": "string" }
+        },
+        "required": ["nummer"]
+      }
     }
   },
   "required": ["all_findings"]

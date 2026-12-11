@@ -1,5 +1,4 @@
 # src/audit/stages/stage_previous_report_scan.py
-import asyncio
 import logging
 from typing import Dict, Any
 
@@ -73,14 +72,13 @@ class PreviousReportScanner:
         report_uri = report_uris[0]
         logging.info(f"Found previous audit report to scan: {report_uri}")
 
-        # 2. Define and run all extraction tasks in parallel
+        # 2. Warm the shared report PDF prefix on task 0 via `run_pool`, then fan out tasks 1..3.
+        # Fail-fast (MAX-7): a partial result would permanently drop baseline data on later runs.
         extraction_tasks = ["extract_chapter_1", "extract_chapter_4", "extract_auflagen", "extract_chapter_7"]
-        coroutines = [self._run_extraction_task(task_name, report_uri) for task_name in extraction_tasks]
-
-        # Fail-fast (MAX-7): the merged result is persisted AND pinned — later runs skip
-        # this stage because the file exists. A partial result would permanently drop the
-        # previous audit's baseline data from the report.
-        results_list = await asyncio.gather(*coroutines)
+        results_list = await AiClient.run_pool(
+            extraction_tasks,
+            lambda task_name: self._run_extraction_task(task_name, report_uri),
+        )
 
         # 3. Aggregate results into a single dictionary
         final_result = {}

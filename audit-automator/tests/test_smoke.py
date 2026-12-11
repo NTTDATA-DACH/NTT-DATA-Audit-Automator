@@ -62,17 +62,12 @@ def test_findings_path_constant_is_consistent():
     assert ALL_FINDINGS_PATH == f"{RESULTS_BASE}/all_findings.json"
 
 
-def test_the_one_model_is_argon():
-    """MAX-5: one GA model for every task; quality and cost are set by thinking level only.
-
-    Preview models are excluded deliberately: they get shut down without much notice
-    (two Gemini 3 previews did in 2026), which would break an audit run mid-flight; the
-    2.5 generation retires on Cloud on 2026-10-20.
-    """
+def test_two_role_models_are_hydrogen_and_neon():
+    """Two GA Gemini 4 models, one role each: Hydrogen (worker) and Neon (judge)."""
     from src import constants
-    assert constants.GEMINI_MODEL == "gemini-4-argon"
-    assert not hasattr(constants, "CHUNK_PROCESSING_MODEL")  # a second model is a second set of rules
-    assert not hasattr(constants, "CHECKER_MODEL")
+    assert constants.GEMINI_MODEL == "gemini-4-hydrogen"
+    assert constants.GEMINI_JUDGE_MODEL == "gemini-4-neon"
+    assert not hasattr(constants, "CHUNK_PROCESSING_MODEL")
     assert constants.CHECKER_THINKING_LEVEL == "high"
     assert constants.MAX_OUTPUT_TOKENS == 65536
 
