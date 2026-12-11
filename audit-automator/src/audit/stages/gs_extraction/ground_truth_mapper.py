@@ -4,6 +4,7 @@ import json
 from typing import Dict, Any, List
 
 from src.assets_loader import load_asset_json
+from src.audit.stages.gs_extraction.anforderung_fields import normalize_baustein_id
 from src.clients.ai_client import AiClient
 from src.clients.rag_client import RagClient
 from src.clients.gcs_client import GcsClient
@@ -27,7 +28,8 @@ class GroundTruthMapper:
         """Convert flat mapping list from AI into structured dict of Baustein ID to Zielobjekt Kürzel list."""
         structured = {}
         for mapping in flat_mappings:
-            baustein_id = mapping.get("baustein_id")
+            raw_id = mapping.get("baustein_id")
+            baustein_id = normalize_baustein_id(raw_id) if raw_id else ""
             kuerzel = mapping.get("zielobjekt_kuerzel")
             if baustein_id and kuerzel:
                 if baustein_id not in structured:

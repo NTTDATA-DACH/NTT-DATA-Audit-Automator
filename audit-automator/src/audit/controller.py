@@ -47,7 +47,7 @@ class AuditController:
         # run_single_stage), so an entry here would never be reached.
         self.runner_dependencies = {
             "Scan-Report": (self.config, self.ai_client, self.rag_client),
-            "Chapter-1": (self.config, self.ai_client, self.rag_client),
+            "Chapter-1": (self.config, self.ai_client, self.rag_client, self.gcs_client),
             "Chapter-3": (self.config, self.gcs_client, self.ai_client, self.rag_client),
             "Chapter-4": (self.config, self.gcs_client, self.ai_client, self.rag_client),
             "Chapter-5": (self.config, self.gcs_client, self.ai_client, self.rag_client),
@@ -98,9 +98,13 @@ class AuditController:
             logging.warning(f"Finding from {stage_name} has an unusable category {category!r}; recording it as 'AG'.")
             category = "AG"
         logging.info(f"Collected new finding from {stage_name}: {category}")
+        description = str(finding.get("description") or "").strip()
+        source_ref = str(finding.get("source_ref") or "").strip()
+        if source_ref and source_ref not in description:
+            description = f"{description} (Fundstelle: {source_ref})"
         return {
             "category": category,
-            "description": finding.get("description"),
+            "description": description,
             "source_chapter": section_number(stage_name, key_path),
             "stage": stage_name,
             "source_key": source_key(key_path),
@@ -108,26 +112,27 @@ class AuditController:
 
     def _extract_findings_recursive(self, data: Any, key_path: Tuple[str, ...] = ()) -> List[Tuple[Dict[str, Any], Tuple[str, ...]]]:
         """
-        Recursively traverses a data structure to find all structured `finding` objects.
-        Returns a flat list of (finding, key_path) pairs. This method does NOT handle
-        the `all_findings` key from Scan-Report, as that is handled separately.
+        Recursively traverses a data structure to find all structured `finding` / `findings` objects.
+        When a dict provides a non-empty atomic `findings` array, those items take precedence over
+        any companion summary `finding` on the same dict so collective + atomic rows are never
+        double-counted.
         """
         found = []
         if isinstance(data, dict):
-            if 'finding' in data and isinstance(data['finding'], dict):
+            atomic_items = [
+                f for f in (data.get('findings') or [])
+                if isinstance(f, dict) and f.get('category') and f.get('category') != 'OK'
+            ] if isinstance(data.get('findings'), list) else []
+
+            if atomic_items:
+                found.extend((f, key_path) for f in atomic_items)
+            elif 'finding' in data and isinstance(data['finding'], dict):
                 finding_obj = data['finding']
                 if finding_obj and finding_obj.get('category') != 'OK':
                     found.append((finding_obj, key_path))
-            # A section with several deficiencies lists them as `findings`: each becomes its
-            # own row in chapter 7.2, with its own number.
-            if isinstance(data.get('findings'), list):
-                found.extend(
-                    (f, key_path) for f in data['findings']
-                    if isinstance(f, dict) and f.get('category') and f.get('category') != 'OK'
-                )
 
             for key, value in data.items():
-                if key == 'findings' and isinstance(value, list):
+                if key in ('finding', 'findings'):
                     continue
                 found.extend(self._extract_findings_recursive(value, key_path + (str(key),)))
         

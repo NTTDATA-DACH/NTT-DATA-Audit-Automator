@@ -17,8 +17,10 @@ from src.audit.stages.gs_extraction.anforderung_fields import (
     STATUS_JA,
     STATUS_NEIN,
     STATUS_TEILWEISE,
+    normalize_baustein_id,
     normalize_status,
 )
+from src.audit.stages.stage_4_pruefplan import Chapter4Runner
 from src.audit.stages.gs_extraction.zielobjekt_index import (
     ZielobjektIndex,
     normalize_key,
@@ -98,14 +100,8 @@ class Chapter5Runner:
 
     @staticmethod
     def _parse_baustein_id(baustein_cell: str) -> str:
-        """Extracts the Baustein ID from a free-form Chapter-4 table cell.
-
-        The AI writes cells like 'ISMS.1 Sicherheitsmanagement', but nothing in the
-        schema enforces that separator, so 'ISMS.1: Titel' or 'ISMS.1 - Titel' occur
-        too. Match the ID pattern rather than splitting on the first space.
-        """
-        match = re.match(r"\s*([A-Z]+(?:\.\d+)+)", baustein_cell)
-        return match.group(1) if match else baustein_cell.split(" ")[0].strip(":-. ")
+        """Extracts and normalises the Baustein ID from a free-form Chapter-4 table cell."""
+        return normalize_baustein_id(baustein_cell)
 
     @staticmethod
     def _controls_from_extracted_data(
@@ -196,26 +192,67 @@ class Chapter5Runner:
             return (header + explanation)[:max_length]
         return f"{header}{explanation}"
 
-    def _generate_control_checklist(self, chapter_4_data: Dict[str, Any], extracted_data_map: Dict[Tuple[str, str], Dict[str, Any]]) -> Dict[str, Any]:
+    def _load_lead_auditor(self) -> str:
+        """Read the Lead Auditor's name from Scan-Report if available, so 5.5.2 `auditor` starts prefilled."""
+        gcs_client = getattr(self, "gcs_client", None)
+        if gcs_client is None:
+            return ""
+        try:
+            scan = gcs_client.read_json(STAGE_RESULTS_PATH.format(stage_name="Scan-Report"))
+            rows = (scan or {}).get("auditteam", {}).get("auditteamleiter", {}).get("table", {}).get("rows") or []
+            for row in rows:
+                if isinstance(row, dict) and str(row.get("Name") or "").strip():
+                    return str(row["Name"]).strip()
+        except Exception:
+            return ""
+        return ""
+
+    @staticmethod
+    def _extract_management_review_date(
+        extracted_data_map: Dict[Tuple[str, str], Dict[str, Any]]
+    ) -> str:
+        """Deterministically extract `DD.MM.YYYY` / `YYYY-MM-DD` from `ISMS.1.A12` when marked `Ja`."""
+        date_re = re.compile(r"\b(\d{2}\.\d{2}\.\d{4}|\d{4}-\d{2}-\d{2})\b")
+        for (cid, _zo), entry in sorted(extracted_data_map.items()):
+            if cid != "ISMS.1.A12":
+                continue
+            if normalize_status(entry.get("umsetzungsstatus")) != STATUS_JA:
+                continue
+            m = date_re.search(str(entry.get("umsetzungserlaeuterung") or ""))
+            if m:
+                return m.group(1)
+        return ""
+
+    def _generate_control_checklist(
+        self,
+        chapter_4_data: Dict[str, Any],
+        extracted_data_map: Dict[Tuple[str, str], Dict[str, Any]],
+        lead_auditor: str = "",
+    ) -> Dict[str, Any]:
         """
         Deterministically generates the control checklist for subchapter 5.5.2,
-        using the specific Zielobjekt selected in the audit plan (Chapter 4)
-        to select the exact instance to audit and populate with customer data.
+        filtering strictly to the Baustein table corresponding to the current `audit_type`
+        when Chapter 4 holds the full 3-year cycle (4.1.1 + 4.1.2 + 4.1.3).
         """
         name = "verifikationDesITGrundschutzChecks"
         logging.info(f"Generating control checklist for {name} based on the specific audit plan...")
-        
-        # Combine bausteine from all possible sections of chapter 4
-        selected_bausteine = []
-        baustein_sections = [
-            "auswahlBausteineErstRezertifizierung", 
-            "auswahlBausteine1Ueberwachungsaudit", 
-            "auswahlBausteine2Ueberwachungsaudit"
+
+        all_sections = [
+            "auswahlBausteineErstRezertifizierung",
+            "auswahlBausteine1Ueberwachungsaudit",
+            "auswahlBausteine2Ueberwachungsaudit",
         ]
-        for section in baustein_sections:
-            section_data = chapter_4_data.get(section, {})
-            if isinstance(section_data, dict):
-                 selected_bausteine.extend(section_data.get("rows", []))
+        audit_type = getattr(getattr(self, "config", None), "audit_type", None)
+        target_section = Chapter4Runner.BAUSTEIN_SECTIONS.get(audit_type) if audit_type else None
+
+        selected_bausteine = []
+        if target_section and isinstance(chapter_4_data.get(target_section), dict):
+            selected_bausteine.extend(chapter_4_data[target_section].get("rows", []))
+        else:
+            for section in all_sections:
+                section_data = chapter_4_data.get(section, {})
+                if isinstance(section_data, dict):
+                    selected_bausteine.extend(section_data.get("rows", []))
         
         if not selected_bausteine:
             logging.warning("No Bausteine found in Chapter 4 results. Checklist for 5.5.2 will be empty.")
@@ -302,7 +339,7 @@ class Chapter5Runner:
                 "baustein": baustein_id_full,
                 "bezogenAufZielobjekt": zielobjekt_name_from_plan,
                 "auditiertAm": "",
-                "auditor": "",
+                "auditor": lead_auditor,
                 "befragtWurde": "",
                 "anforderungen": anforderungen_list
             })
@@ -871,8 +908,12 @@ class Chapter5Runner:
             raise
 
         extracted_check_data_map = self._load_extracted_check_data()
+        lead_auditor = self._load_lead_auditor()
+        mgmt_review_date = self._extract_management_review_date(extracted_check_data_map)
 
-        checklist_result = self._generate_control_checklist(chapter_4_data, extracted_check_data_map)
+        checklist_result = self._generate_control_checklist(
+            chapter_4_data, extracted_check_data_map, lead_auditor=lead_auditor
+        )
         massnahmen = await self._risikoanalyse_massnahmen()
         risiko_result = self._generate_risikoanalyse_checklist(chapter_4_data, extracted_check_data_map, massnahmen or [])
         zusammenfassung = await self._generate_risikoanalyse_zusammenfassung(chapter_4_data, extracted_check_data_map, massnahmen)
@@ -882,6 +923,8 @@ class Chapter5Runner:
         }
 
         final_result = {**checklist_result, **risiko_result}
+        if mgmt_review_date:
+            final_result["datumLetzteManagementbewertung"] = mgmt_review_date
         
         logging.info(f"Successfully prepared data for stage {self.STAGE_NAME}")
         return final_result

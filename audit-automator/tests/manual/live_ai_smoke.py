@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live smoke test for the Gemini client (gemini-4-argon on the Agent Platform).
+"""Live smoke test for the Gemini client (gemini-4-hydrogen / gemini-4-neon on the Agent Platform).
 
 Unlike tests/test_smoke.py (offline, no SDK calls), this script makes a REAL
 request through `AiClient`, exercising the full path: client init ->

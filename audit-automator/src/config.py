@@ -9,6 +9,28 @@ except ImportError:  # python-dotenv is only needed for local .env files; cloud 
     def load_dotenv(*args, **kwargs):
         return False
 
+from src.constants import AUDIT_TYPE_ALIASES, AUDIT_TYPE_ERST, VALID_AUDIT_TYPES
+
+
+def normalize_audit_type(raw: str) -> str:
+    """Normalize `AUDIT_TYPE` and warn explicitly on legacy `'Zertifizierungsaudit'`."""
+    cleaned = (raw or "").strip()
+    if cleaned in VALID_AUDIT_TYPES:
+        return cleaned
+    if cleaned in AUDIT_TYPE_ALIASES:
+        return AUDIT_TYPE_ALIASES[cleaned]
+    if cleaned == "Zertifizierungsaudit":
+        logging.warning(
+            "AUDIT_TYPE='Zertifizierungsaudit' does not distinguish initial vs. re-certification; "
+            f"mapping to '{AUDIT_TYPE_ERST}'. Set 'Erst-Zertifizierung' or 'Re-Zertifizierung' explicitly."
+        )
+        return AUDIT_TYPE_ERST
+    logging.warning(
+        f"Unrecognised AUDIT_TYPE={cleaned!r}; expected one of {', '.join(VALID_AUDIT_TYPES)}."
+    )
+    return cleaned
+
+
 @dataclass(frozen=True)
 class AppConfig:
     """
@@ -54,6 +76,8 @@ def load_config_from_env() -> AppConfig:
             raise ValueError(f"Configuration Error: Missing required environment variable: {var}")
         # Convert to lowercase to match dataclass fields
         config_values[var.lower()] = value
+
+    config_values["audit_type"] = normalize_audit_type(config_values["audit_type"])
 
     # Handle special case and boolean variables
     config_values["is_test_mode"] = os.getenv("TEST", "false").lower() == "true"

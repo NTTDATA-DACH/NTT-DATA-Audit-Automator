@@ -10,7 +10,13 @@ from datetime import datetime
 from src.assets_loader import load_asset_json
 from src.config import AppConfig
 from src.clients.gcs_client import GcsClient
-from src.constants import ALL_FINDINGS_PATH, RESULTS_BASE, STAGE_RESULTS_PATH, REPORT_SCHEMA_PATH
+from src.constants import (
+    ALL_FINDINGS_PATH,
+    CERTIFICATION_AUDIT_TYPES,
+    REPORT_SCHEMA_PATH,
+    RESULTS_BASE,
+    STAGE_RESULTS_PATH,
+)
 from src.audit.staleness import stale_inputs
 from src.audit.finding_sources import CHAPTER_3_SUMMARY_SCOPES
 from src.audit.report_references import (
@@ -151,6 +157,34 @@ class ReportGenerator:
         audittyp_content = stage_data.get('audittyp', {}).get('content', self.config.audit_type)
         self._set_value_by_path(report, 'bsiAuditReport.allgemeines.audittyp.content', audittyp_content)
 
+        # Populate 1.10 Toolbasierte Audit-Unterstützung when stage supplied tool metadata
+        tool_meta = stage_data.get('toolbasierteUnterstuetzung')
+        if isinstance(tool_meta, dict):
+            tool_list = self._ensure_list_path_exists(
+                report, 'bsiAuditReport.allgemeines.toolbasierteUnterstuetzung.content', min_length=3
+            )
+            if len(tool_list) >= 3:
+                if tool_meta.get('tool'):
+                    tool_list[0]['text'] = tool_meta['tool']
+                if tool_meta.get('version'):
+                    tool_list[1]['text'] = tool_meta['version']
+                if tool_meta.get('kompendiumStand'):
+                    tool_list[2]['text'] = tool_meta['kompendiumStand']
+
+        # Populate 5.2 cycle-synthesis hint when available and 5.2 Feststellung is still blank
+        synthese = stage_data.get('aenderungenSynthese')
+        if isinstance(synthese, dict) and synthese.get('hinweis'):
+            c52 = self._ensure_list_path_exists(
+                report, 'bsiAuditReport.vorOrtAudit.aenderungenAmInformationsverbund.content', min_length=0
+            )
+            questions52 = [i for i in c52 if isinstance(i, dict) and i.get('type') == 'question']
+            if synthese.get('scope_unchanged') is True and questions52 and questions52[0].get('answer') is None:
+                questions52[0]['answer'] = False
+            for item in c52:
+                if isinstance(item, dict) and item.get('type') == 'finding' and not str(item.get('findingText') or '').strip():
+                    item['findingText'] = synthese['hinweis']
+                    break
+
     async def assemble_report(self) -> None:
         """
         Main method to assemble the final report.
@@ -278,27 +312,42 @@ class ReportGenerator:
         Chapters 3 and 5 answer question blocks the same way (a list of answers in the order
         of the Muster's questions, plus `finding` or `findings`), so one writer serves both.
         """
-        texts = []
-        if isinstance(result.get('finding'), dict):
-            texts.append(self._finding_text(result['finding']))
-        texts.extend(self._finding_text(f) for f in result.get('findings') or [] if isinstance(f, dict))
+        atomic = [
+            f for f in (result.get("findings") or [])
+            if isinstance(f, dict) and f.get("category") and f.get("category") != "OK"
+        ] if isinstance(result.get("findings"), list) else []
+        structured: List[Dict[str, Any]] = []
+        if atomic:
+            structured = atomic
+        elif isinstance(result.get("finding"), dict):
+            structured = [result["finding"]]
+
+        section_summary = str(
+            result.get("section_summary")
+            or (result.get("finding", {}).get("assessment") if isinstance(result.get("finding"), dict) else "")
+            or ""
+        ).strip()
+
+        texts = [self._finding_text(f) for f in structured]
         if texts:
             # No padding: a section without a Feststellung slot (3.4.7 in the Muster) must not
             # grow an empty prose item; its finding still reaches chapter 7.2.
             finding_list = self._ensure_list_path_exists(report, f"{target_path}.content", min_length=0)
             if finding_list:
                 self._write_finding_items(finding_list, texts)
-                structured = []
-                if isinstance(result.get("finding"), dict):
-                    structured.append(result["finding"])
-                structured.extend(f for f in result.get("findings") or [] if isinstance(f, dict))
-                for item, finding in zip((i for i in finding_list if i.get("type") == "finding"), structured):
-                    assessment = str(finding.get("assessment") or "").strip()
+                for idx, (item, finding) in enumerate(zip((i for i in finding_list if i.get("type") == "finding"), structured)):
+                    assessment = str(finding.get("assessment") or (section_summary if idx == 0 else "") or "").strip()
                     if assessment:
                         if finding.get("category") == "OK":
                             item["findingText"] = assessment
                         else:
                             item["assessment"] = assessment
+        elif section_summary:
+            finding_list = self._ensure_list_path_exists(report, f"{target_path}.content", min_length=0)
+            for item in finding_list:
+                if item.get("type") == "finding":
+                    item["findingText"] = section_summary
+                    break
 
         if "answers" in result:
             answers = result.get("answers", [])
@@ -505,8 +554,11 @@ class ReportGenerator:
         }
 
         for key, data in stage_data.items():
+            if key in ("anzahlModellierteBausteine", "anzahlZuPruefendeBausteine") and isinstance(data, int):
+                self._set_value_by_path(report, f"{base_path}.{key}", data)
+                continue
             target_path = key_to_path_map.get(key)
-            if not target_path: continue
+            if not target_path or not isinstance(data, dict): continue
             
             # Non-destructive update: Only write to the report if the stage data
             # for this section is non-empty. This preserves the baseline from Scan-Report.
@@ -521,6 +573,22 @@ class ReportGenerator:
             data = stage_data["verifikationDesITGrundschutzChecks"]
             path = "bsiAuditReport.vorOrtAudit.verifikationDesITGrundschutzChecks.einzelergebnisse.bausteinPruefungen"
             self._set_value_by_path(report, path, data.get("einzelergebnisse", {}).get("bausteinPruefungen", []))
+
+        if stage_data.get("datumLetzteManagementbewertung"):
+            c51 = self._ensure_list_path_exists(
+                report,
+                "bsiAuditReport.vorOrtAudit.wirksamkeitSicherheitsmanagementsystem.content",
+                min_length=0,
+            )
+            for item in c51:
+                if (
+                    isinstance(item, dict)
+                    and item.get("type") == "prose"
+                    and "managementbewertung" in str(item.get("label") or "").lower()
+                    and not str(item.get("text") or "").strip()
+                ):
+                    item["text"] = str(stage_data["datumLetzteManagementbewertung"]).strip()
+                    break
 
         if "risikoanalyseA5" in stage_data:
             data = stage_data["risikoanalyseA5"]
@@ -570,8 +638,23 @@ class ReportGenerator:
         # previous report belong to its certification cycle: a surveillance audit continues
         # that cycle and shows them, a (re-)certification audit starts a new one and plans
         # 4.1.1 itself, with 4.1.2/4.1.3 left empty until the surveillance audits happen.
-        if self.config.audit_type == self.CERTIFICATION_AUDIT_TYPE:
-            logging.info("Zertifizierungsaudit: the previous report's Baustein tables (4.1.1-4.1.3) are not carried over.")
+        if stage_data.get("vorzertifikatGueltigBis"):
+            self._set_value_by_path(
+                report,
+                "bsiAuditReport.allgemeines.auditprojektierung.vorzertifikatGueltigBis",
+                str(stage_data["vorzertifikatGueltigBis"]).strip(),
+            )
+        prev_iv = stage_data.get("informationsverbund")
+        if isinstance(prev_iv, dict):
+            iv_list = self._ensure_list_path_exists(
+                report, "bsiAuditReport.allgemeines.informationsverbund.content", min_length=2
+            )
+            if len(iv_list) >= 2:
+                iv_list[0]["text"] = str(prev_iv.get("kurzbezeichnung") or "")
+                iv_list[1]["text"] = str(prev_iv.get("kurzbeschreibung") or "")
+
+        if self.config.audit_type in CERTIFICATION_AUDIT_TYPES:
+            logging.info(f"{self.config.audit_type}: the previous report's Baustein tables (4.1.1-4.1.3) are not carried over.")
         else:
             self._set_value_by_path(report, 'bsiAuditReport.erstellungEinesPruefplans.auditplanung.auswahlBausteineErstRezertifizierung.table.rows', stage_data.get('auswahlBausteineErstRezertifizierung', {}).get('table', {}).get('rows', []))
             self._set_value_by_path(report, 'bsiAuditReport.erstellungEinesPruefplans.auditplanung.auswahlBausteine1Ueberwachungsaudit.table.rows', stage_data.get('auswahlBausteine1Ueberwachungsaudit', {}).get('table', {}).get('rows', []))

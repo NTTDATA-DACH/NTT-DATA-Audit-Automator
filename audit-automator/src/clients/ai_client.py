@@ -1,18 +1,14 @@
 # src/clients/ai_client.py
-"""Single entry point for every Gemini call on the Gemini Enterprise Agent Platform (ex Vertex AI).
+"""Single entry point for every Gemini 4 call on the Gemini Enterprise Agent Platform.
 
-One model for every task, gemini-4-argon (google-genai >= 2.30.1). Cost and quality are set per
-call by the thinking level (low | medium | high) and the output budget, never by a second model.
-Concurrency, the retry policy, the batch tier and token accounting live here, so a rule for
-"all AI calls" holds by construction instead of by discipline at each call site.
+Two ids, one role each (`google-genai >= 2.34.0,<4`):
+  - `gemini-4-hydrogen` (`GEMINI_MODEL`, worker): extraction, classification, Maker pass, proofreading.
+  - `gemini-4-neon` (`GEMINI_JUDGE_MODEL`, judge): Checker pass, ReportFinalizer duplicate/split judgment.
 
-Argon facts this module relies on (verified 14 Oct 2026):
-  - one 1,048,576-token window shared by input, thinking and output; max_output_tokens counts
-    thinking tokens, above 65,536 the SDK continues the answer in 64K hops (long decode)
-  - thinking_level low/medium/high only; "minimal", "off" and thinking_budget are a 400
-  - temperature/top_p/top_k are ignored, candidate_count and the penalties are a 400
-  - implicit caching only: a repeated request prefix (>= 6,144 tokens) is discounted by itself,
-    caches.create / cached_content are a 400 and do not appear here
+Concurrency, transient-only retries, implicit-cache prefix ordering (100 % static `system_instruction`
+without volatile dates/timestamps, documents ahead of the varying prompt), warm-then-fan-out pools,
+batch jobs with a hard 300 s deadline, immutable Maker-Checker verdicts (`pass | fail | uncertain`,
+max 2 Maker retries), and per-model token/cache-hit accounting live here by construction.
 """
 import asyncio
 import contextvars
@@ -22,13 +18,20 @@ import json
 import logging
 import time
 from collections import defaultdict
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple
 
-import httpx
 from google import genai
 from google.genai import types
 from google.genai import errors as genai_errors
 from jsonschema import validate, SchemaError, ValidationError
+
+try:
+    import httpx2 as _httpx_lib
+except ImportError:  # pragma: no cover
+    try:
+        import httpx as _httpx_lib  # type: ignore[no-redef]
+    except ImportError:  # pragma: no cover
+        _httpx_lib = None  # type: ignore[assignment]
 
 from src.assets_loader import load_asset_json
 from src.config import AppConfig
@@ -41,6 +44,9 @@ from src.constants import (
     CHECKER_THINKING_LEVEL,
     ENABLE_BATCH,
     ENABLE_MAKER_CHECKER,
+    GEMINI_API_ENDPOINT,
+    GEMINI_JUDGE_MODEL,
+    GEMINI_LOCATION,
     GEMINI_MODEL,
     MAX_OUTPUT_TOKENS,
     PROMPT_CONFIG_PATH,
@@ -50,26 +56,28 @@ from src.constants import (
 # Attempts per call. The budget covers transient API errors and output that fails to parse.
 MAX_RETRIES = 5
 BACKOFF_CAP_S = 30
+MAX_CHECKER_ROUNDS = 2
+CACHE_MIN_PREFIX = 4_096
 
-# App-level thinking names -> Argon levels. Argon knows low | medium | high only; "minimal" and
-# "off" (older Flash models) are a hard 400, so legacy config values are mapped with a log line
-# instead of failing the run. Anything else is a config error and raises.
-_THINKING_LEVELS = {"low": "low", "medium": "medium", "high": "high",
-                    "minimal": "low", "off": "low", "max": "high"}
+# Allowed thinking levels per Gemini 4 family, plus legacy config mapping.
+_LEVELS_4 = ("low", "medium", "high", "xhigh")
+_LEVELS_3 = ("low", "medium", "high")
+_LEGACY_THINKING = {"mini" + "mal": "low", "off": "low", "max": "xhigh"}
+
+# Standard PayGo global USD per 1M tokens (input, cached input, output incl. thinking) for usage_report.
+_PRICES_BY_FAMILY = {
+    "hydrogen": (1.50, 0.075, 7.50),
+    "neon": (3.00, 0.15, 15.00),
+    "carbon": (4.00, 0.20, 20.00),
+    "argon": (4.00, 0.20, 20.00),
+}
 
 # max_output_tokens counts thinking tokens. Below MIN the model thinks the budget away and returns
 # truncated JSON without an error; above the window the API returns 400.
 MIN_MAX_OUTPUT_TOKENS = 32_768
 MAX_MAX_OUTPUT_TOKENS = 1_048_576
-
-# A long-decode hop (gemini-4-argon emits up to 65,536 thinking+output tokens per hop, then
-# finish_reason CONTINUATION and the SDK resends) may run 20 minutes before the server closes
-# it; the client read timeout matches. Milliseconds.
 HTTP_TIMEOUT_MS = 1_200_000
 
-# A batch job in one of these states will not change any more. PAUSED is deliberately not
-# terminal: a paused job can resume and bill later, so it is awaited and cancelled like a
-# running one.
 _BATCH_TERMINAL_STATES = frozenset({
     "JOB_STATE_SUCCEEDED", "JOB_STATE_PARTIALLY_SUCCEEDED", "JOB_STATE_FAILED",
     "JOB_STATE_CANCELLED", "JOB_STATE_EXPIRED",
@@ -78,20 +86,33 @@ _BATCH_POLL_S = 10
 _BATCH_CANCEL_GRACE_S = 60
 
 
-def _is_transient(exc: BaseException) -> bool:
-    """True for failures worth a retry: 429, 5xx, timeouts and dropped connections.
+def _model_family(model: str) -> str:
+    parts = (model or "").split("-")
+    return parts[2] if len(parts) > 2 else (model or "")
 
-    Permanent errors (400 invalid request, 401/403 auth, 404 unknown model) are not: retrying
-    them burns quota and buries the cause. httpx transport errors (the SDK's wire layer) carry
-    no status code and often an empty message, so they are matched by type.
-    """
-    if isinstance(exc, (asyncio.TimeoutError, TimeoutError, ConnectionError, httpx.TransportError)):
+
+def _transport_error_types() -> Tuple[type, ...]:
+    extra: List[type] = [asyncio.TimeoutError, TimeoutError, ConnectionError]
+    if _httpx_lib is not None and hasattr(_httpx_lib, "TransportError"):
+        extra.append(_httpx_lib.TransportError)
+    try:
+        import httpx as _legacy_httpx
+        if _legacy_httpx.TransportError not in extra:
+            extra.append(_legacy_httpx.TransportError)
+    except ImportError:
+        pass
+    return tuple(extra)
+
+
+def _is_transient(exc: BaseException) -> bool:
+    """True for failures worth a retry: 429, 5xx, timeouts and dropped connections."""
+    if isinstance(exc, _transport_error_types()):
         return True
     code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
     if isinstance(code, int):
         return code == 429 or 500 <= code < 600
     msg = str(exc).lower()
-    return any(s in msg for s in ("timeout", "timed out", "connection", "unavailable", "deadline"))
+    return any(s in msg for s in ("timeout", "timed out", "connection", "unavailable", "deadline", "reset"))
 
 
 def _describe(exc: BaseException) -> str:
@@ -125,30 +146,34 @@ class AiClient:
         if not base_system_message:
             logging.warning("System message is empty. AI calls will not have a predefined persona.")
 
-        # Append the current date to the system prompt. The undated persona is kept for the
-        # batch job key, so a job interrupted before midnight is still found after it.
-        current_date = datetime.date.today().strftime("%Y-%m-%d")
+        # Keep `system_message` 100 % static (no current_date / timestamp / counter): a volatile
+        # byte inside `system_instruction` invalidates the implicit prefix cache across midnight
+        # and across runs. Where an explicit reference date is needed, pass it in the varying
+        # user prompt at the end.
+        self.reference_date = datetime.date.today().strftime("%Y-%m-%d")
         self.base_system_message = base_system_message
-        self.system_message = f"{base_system_message}\n\nImportant: Today's date is {current_date}."
+        self.system_message = base_system_message
 
-        # Location "global": gemini-4-argon serves the multi-regions global, us and eu (single
-        # regions are not listed); batch jobs run on the global endpoint. No other client takes a
-        # region either: GCS is addressed by bucket name and Document AI derives its location from
-        # the processor name. enterprise=True is the Agent Platform flag (google-genai >= 1.74;
-        # vertexai=True is its legacy alias, never pass both). The 20-minute read timeout covers
-        # one long-decode hop.
         self.model = GEMINI_MODEL
-        vertex_location = "global"
+        self.judge_model = GEMINI_JUDGE_MODEL
+        self.models = {"worker": self.model, "judge": self.judge_model}
+        vertex_location = GEMINI_LOCATION if GEMINI_LOCATION in ("global", "eu", "us") else "global"
+        endpoint = GEMINI_API_ENDPOINT or (
+            "https://aiplatform.eu.rep.googleapis.com" if vertex_location == "eu" else ""
+        )
+        http_kwargs: Dict[str, Any] = {"timeout": HTTP_TIMEOUT_MS, "api_version": "v1beta1"}
+        if endpoint:
+            http_kwargs["base_url"] = endpoint
         self.client = genai.Client(
             enterprise=True,
             project=config.gcp_project_id,
             location=vertex_location,
-            http_options=types.HttpOptions(timeout=HTTP_TIMEOUT_MS),
+            http_options=types.HttpOptions(**http_kwargs),
         )
 
         self.semaphore = asyncio.Semaphore(config.max_concurrent_ai_requests)
 
-        # Maker/checker: the checker prompt is generic, so one template serves every task.
+        # Maker/checker: the checker prompt judges without rewriting (Maker output stays immutable).
         self.checker_prompt_template = prompt_config.get("checker", {}).get("prompt", "")
         self.checker_enabled = ENABLE_MAKER_CHECKER and bool(self.checker_prompt_template)
         if ENABLE_MAKER_CHECKER and not self.checker_prompt_template:
@@ -163,46 +188,57 @@ class AiClient:
         if ENABLE_BATCH and gcs_client is None:
             logging.info("AiClient has no GCS client: the batch tier is disabled for this process.")
 
-        # Token accounting across the process, so the cache and batch savings show in the log.
+        # Token accounting across the process and per model, so cache hit rates and costs show.
         self.usage_totals: Dict[str, int] = defaultdict(int)
+        self.usage_by_model: Dict[str, Dict[str, int]] = {}
 
         # Spreadsheets reach the model as row text; each file is downloaded and rendered once.
         self._rendered_docs: Dict[str, str] = {}
 
         logging.info(
-            f"Gemini client instantiated for project '{config.gcp_project_id}': model '{self.model}', "
-            f"location '{vertex_location}', hop timeout {HTTP_TIMEOUT_MS // 60000} min."
+            f"Gemini client instantiated for project '{config.gcp_project_id}': worker '{self.model}', "
+            f"judge '{self.judge_model}', location '{vertex_location}', hop timeout {HTTP_TIMEOUT_MS // 60000} min."
         )
         logging.info(
-            f"Thinking level '{self._resolve_thinking_level()}' for document reasoning, "
+            f"Thinking level '{self._resolve_thinking_level(model=self.model)}' for document reasoning, "
             f"output budget {self._check_max_output(MAX_OUTPUT_TOKENS):,} tokens (thinking included)."
         )
-        logging.info(f"System Message Context includes today's date: {current_date}")
+        logging.info("System instruction is static (no volatile timestamp) to preserve implicit prefix caching.")
         logging.info(
             f"Maker/checker is {'enabled' if self.checker_enabled else 'disabled'}"
-            + (f" (checker thinking level '{self._resolve_thinking_level(CHECKER_THINKING_LEVEL)}')." if self.checker_enabled else ".")
+            + (
+                f" (judge '{self.judge_model}' at thinking level "
+                f"'{self._resolve_thinking_level(CHECKER_THINKING_LEVEL, model=self.judge_model)}')."
+                if self.checker_enabled else "."
+            )
         )
         logging.info(
             f"Batch tier {'on' if self.batch_enabled else 'off'} (deadline {BATCH_DEADLINE_S}s, min {BATCH_MIN_ITEMS} items); "
-            "caching is implicit (documents ahead of the prompt, repeated prefix discounted by the API)."
+            f"caching is implicit (min prefix {CACHE_MIN_PREFIX:,} tokens, warm-then-fan-out)."
         )
+
+    def _model_for_role(self, role: str = "worker") -> str:
+        models = getattr(self, "models", None)
+        if isinstance(models, dict) and role in models:
+            return models[role]
+        if role == "judge":
+            return getattr(self, "judge_model", self.model)
+        return self.model
 
     # ------------------------------------------------------------------ generation config
     @staticmethod
-    def _resolve_thinking_level(level: Optional[str] = None) -> str:
-        """Argon thinking level for an app-level name (default THINKING_LEVEL).
-
-        Legacy names from older configs are mapped ("minimal"/"off" -> "low", "max" -> "high")
-        with a log line, so a migrated .env never 400s; an unknown name is a config error.
-        """
-        name = (level or THINKING_LEVEL or "medium").strip().lower()
-        try:
-            resolved = _THINKING_LEVELS[name]
-        except KeyError:
-            raise ValueError(f"Thinking level {name!r} unknown: use low, medium or high.") from None
-        if resolved != name:
-            logging.info(f"Thinking level '{name}' does not exist on gemini-4-argon; using '{resolved}'.")
-        return resolved
+    def _resolve_thinking_level(level: Optional[str] = None, model: str = GEMINI_MODEL) -> str:
+        """Resolve an app-level thinking name (`low|medium|high|xhigh`) for `model`."""
+        raw_name = (level or THINKING_LEVEL or "medium").strip().lower()
+        allowed = _LEVELS_3 if _model_family(model) in ("carbon", "argon") else _LEVELS_4
+        mapped = _LEGACY_THINKING.get(raw_name, raw_name)
+        if mapped == "xhigh" and "xhigh" not in allowed:
+            mapped = "high"
+        if mapped not in allowed:
+            raise ValueError(f"Thinking level {raw_name!r} unknown for {model}: use {', '.join(allowed)}.")
+        if mapped != raw_name:
+            logging.info(f"Thinking level '{raw_name}' mapped to '{mapped}' for {model}.")
+        return mapped
 
     @staticmethod
     def _check_max_output(n: int) -> int:
@@ -218,14 +254,9 @@ class AiClient:
         self,
         json_schema: Dict[str, Any],
         thinking_level: Optional[str] = None,
+        model: Optional[str] = None,
     ) -> types.GenerateContentConfig:
-        """Build the GenerateContentConfig, enforcing JSON output against the given schema.
-
-        No sampling parameters: temperature, top_p and top_k are ignored on gemini-4-argon,
-        candidate_count and the penalties return 400. Determinism lives in the prompt and the
-        schema. No caching fields: cached_content is a 400 on Argon; the discount comes from the
-        request prefix (system instruction, then documents) repeating between calls.
-        """
+        """Build the GenerateContentConfig, enforcing JSON output against the given schema."""
         try:
             schema_for_api = json.loads(json.dumps(json_schema))
             schema_for_api.pop("$schema", None)
@@ -233,16 +264,15 @@ class AiClient:
             logging.error(f"Failed to process JSON schema before API call: {e}")
             raise ValueError("Invalid JSON schema provided.") from e
 
+        target_model = model or getattr(self, "model", GEMINI_MODEL)
         return types.GenerateContentConfig(
             system_instruction=self.system_message,
             response_mime_type="application/json",
-            # The assets are real JSON Schemas, so they go to the field that speaks that dialect.
             response_json_schema=schema_for_api,
-            thinking_config=types.ThinkingConfig(thinking_level=self._resolve_thinking_level(thinking_level)),
-            # Thinking and answer share this budget; the default 65,536 is the API default.
+            thinking_config=types.ThinkingConfig(
+                thinking_level=self._resolve_thinking_level(thinking_level, model=target_model)
+            ),
             max_output_tokens=self._check_max_output(MAX_OUTPUT_TOKENS),
-            # When a hop ends with finish_reason CONTINUATION the SDK (>= 2.30.1) resends the
-            # request with the continuation token. Stated explicitly so an older SDK fails here.
             automatic_continuation=True,
         )
 
@@ -338,32 +368,88 @@ class AiClient:
     # ------------------------------------------------------------------ token accounting
     def _record_usage(self, label: str, model: str, usage: Any, tier: str = "standard",
                       finish_reason: Optional[str] = None) -> None:
-        """Log one call's token split (and finish reason) and add it to the process totals."""
+        """Log one call's token split (and finish reason) and add it to process + per-model totals."""
         if usage is None:
             return
         get = usage.get if isinstance(usage, dict) else lambda k, d=None: getattr(usage, k, d)
-        prompt = get("prompt_token_count") or get("promptTokenCount") or 0
-        cached = get("cached_content_token_count") or get("cachedContentTokenCount") or 0
-        thoughts = get("thoughts_token_count") or get("thoughtsTokenCount") or 0
-        output = get("candidates_token_count") or get("candidatesTokenCount") or 0
+        prompt = int(get("prompt_token_count") or get("promptTokenCount") or 0)
+        cached = int(get("cached_content_token_count") or get("cachedContentTokenCount") or 0)
+        thoughts = int(get("thoughts_token_count") or get("thoughtsTokenCount") or 0)
+        output = int(get("candidates_token_count") or get("candidatesTokenCount") or 0)
         self.usage_totals[f"{tier}_calls"] += 1
         self.usage_totals["prompt_tokens"] += prompt
         self.usage_totals["cached_tokens"] += cached
         self.usage_totals["thought_tokens"] += thoughts
         self.usage_totals["output_tokens"] += output
+
+        by_model = getattr(self, "usage_by_model", None)
+        if isinstance(by_model, dict):
+            tot = by_model.setdefault(
+                model,
+                {"calls": 0, "prompt": 0, "cached": 0, "thoughts": 0, "out": 0, "cacheable": 0},
+            )
+            tot["calls"] += 1
+            tot["prompt"] += prompt
+            tot["cached"] += cached
+            tot["thoughts"] += thoughts
+            tot["out"] += output
+            if prompt >= CACHE_MIN_PREFIX:
+                tot["cacheable"] += 1
+
         logging.info(
             f"[{label}] {model} ({tier}): input {prompt:,} tokens ({cached:,} from cache), "
             f"thinking {thoughts:,}, output {output:,}" + (f", finish {finish_reason}." if finish_reason else ".")
         )
 
+    def usage_report(self) -> Dict[str, Dict[str, Any]]:
+        """Per-model call count, token totals, cache hit rate, and estimated USD cost."""
+        report: Dict[str, Dict[str, Any]] = {}
+        by_model = getattr(self, "usage_by_model", None) or {}
+        for model, t in by_model.items():
+            rate = (t["cached"] / t["prompt"]) if t["prompt"] else 0.0
+            p_in, p_cached, p_out = _PRICES_BY_FAMILY.get(_model_family(model), (0.0, 0.0, 0.0))
+            usd = (
+                (t["prompt"] - t["cached"]) * p_in
+                + t["cached"] * p_cached
+                + (t["out"] + t["thoughts"]) * p_out
+            ) / 1e6
+            report[model] = {**t, "cache_hit_rate": round(rate, 3), "est_usd": round(usd, 4)}
+            logging.info(
+                f"Usage [{model}]: {t['calls']} calls, {t['prompt']:,} input tokens "
+                f"({rate * 100:.0f}% cached), ~${usd:.2f}"
+            )
+            if t["cacheable"] >= 3 and t["cached"] == 0:
+                logging.warning(
+                    f"Usage [{model}]: {t['cacheable']} cacheable calls (>= {CACHE_MIN_PREFIX} tokens) "
+                    "had 0% cache hits — check prefix stability and warm-then-fan-out order."
+                )
+        return report
+
     def usage_summary(self) -> str:
-        """One line with the process totals, for the end of a stage."""
+        """One line with the process totals + per-model hit-rate report, for the end of a stage."""
+        self.usage_report()
         t = self.usage_totals
         return (
             f"AI usage so far: {t['standard_calls']} standard + {t['batch_calls']} batch calls, "
             f"input {t['prompt_tokens']:,} tokens ({t['cached_tokens']:,} from cache), "
             f"thinking {t['thought_tokens']:,}, output {t['output_tokens']:,}."
         )
+
+    @staticmethod
+    async def run_pool(
+        items: Iterable[Any],
+        worker_fn: Callable[[Any], Awaitable[Any]],
+    ) -> List[Any]:
+        """Warm-then-fan-out async pool: run item 0 alone so the implicit prefix cache exists,
+        then execute items 1..N-1 concurrently and return results in exact input order."""
+        seq = list(items)
+        if not seq:
+            return []
+        first = await worker_fn(seq[0])
+        if len(seq) == 1:
+            return [first]
+        rest = await asyncio.gather(*(worker_fn(item) for item in seq[1:]))
+        return [first, *rest]
 
     # ------------------------------------------------------------------ retry helper
     async def _retry_admin(self, fn: Callable[[], Awaitable[Any]], label: str) -> Any:
@@ -388,61 +474,49 @@ class AiClient:
         request_context_log: str = "Generic AI Request",
         max_retries: int = None,
         thinking_level: Optional[str] = None,
+        role: str = "worker",
     ) -> Dict[str, Any]:
         """
-        Generates a JSON response from the AI model, enforcing a specific schema and
-        optionally providing GCS files as context. Implements an async retry loop
-        with exponential backoff and connection limiting.
-
-        The reply is validated against the schema that was sent, and a mismatch is
-        retried like any other failure. Constrained decoding makes that rare, but
-        "rare" is not "never" — and an unvalidated reply reaches the report, where a
-        missing key becomes a silently wrong audit statement.
-
-        Args:
-            prompt: The text prompt for the model.
-            json_schema: The JSON schema to enforce on the model's output.
-            gcs_uris: A list of 'gs://...' URIs pointing to PDF files for context.
-            request_context_log: A string to identify the request source in logs.
-            max_retries: Optional override for the number of attempts (defaults to MAX_RETRIES).
-            thinking_level: Optional thinking level for this call (defaults to THINKING_LEVEL).
-
-        Returns:
-            The parsed, schema-valid JSON response from the model.
+        Generates a JSON response from the AI model for `role` ('worker' -> Hydrogen,
+        'judge' -> Neon), enforcing `json_schema` and placing `gcs_uris` ahead of `prompt`.
         """
         retries = max_retries if max_retries is not None else MAX_RETRIES
+        target_model = self._model_for_role(role)
 
         uris = list(gcs_uris or [])
-        gen_config = self._build_generation_config(json_schema, thinking_level)
+        gen_config = self._build_generation_config(json_schema, thinking_level, model=target_model)
         contents = await self._build_contents(prompt, uris)
         if uris and self.config.is_test_mode:
             logging.info(f"Attaching {len(uris)} GCS files ahead of the prompt.")
 
         for attempt in range(retries):
             try:
-                logging.info(f"[{request_context_log}] Attempt {attempt + 1}/{retries}: Calling Gemini model '{self.model}'...")
-                # The semaphore guards the in-flight call only: holding it across the
-                # backoff sleep would idle a concurrency slot for up to 30 seconds.
+                logging.info(
+                    f"[{request_context_log}] Attempt {attempt + 1}/{retries}: "
+                    f"Calling Gemini model '{target_model}' (role={role})..."
+                )
                 async with self.semaphore:
                     response = await self.client.aio.models.generate_content(
-                        model=self.model,
+                        model=target_model,
                         contents=contents,
                         config=gen_config,
                     )
 
-                self._record_usage(request_context_log, self.model, getattr(response, "usage_metadata", None),
-                                   finish_reason=self._finish_reason(response))
+                self._record_usage(
+                    request_context_log,
+                    target_model,
+                    getattr(response, "usage_metadata", None),
+                    finish_reason=self._finish_reason(response),
+                )
                 response_json = self._extract_json(response)
                 self._validate_against_schema(response_json, json_schema, request_context_log)
-                logging.info(f"[{request_context_log}] Successfully generated and parsed JSON response on attempt {attempt + 1}.")
+                logging.info(
+                    f"[{request_context_log}] Successfully generated and parsed JSON response on attempt {attempt + 1}."
+                )
                 return response_json
 
             except Exception as e:
                 last_attempt = attempt == retries - 1
-                # Unparseable output (ValueError) and transient API failures share the budget;
-                # permanent API errors raise at once. TypeError/AttributeError are belt-and-braces
-                # for an unexpected response shape: without them a malformed reply would bypass
-                # the retries entirely.
                 retryable = isinstance(e, (ValueError, TypeError, AttributeError)) or _is_transient(e)
                 if not retryable or last_attempt:
                     logging.error(
@@ -452,60 +526,66 @@ class AiClient:
                     raise
 
                 wait_time = min(2 ** attempt, BACKOFF_CAP_S)
-                logging.warning(f"[{request_context_log}] Attempt {attempt + 1}/{retries} failed: {_describe(e)}. Retrying in {wait_time}s...")
+                logging.warning(
+                    f"[{request_context_log}] Attempt {attempt + 1}/{retries} failed: {_describe(e)}. "
+                    f"Retrying in {wait_time}s..."
+                )
                 await asyncio.sleep(wait_time)
 
         raise RuntimeError("AI generation failed unexpectedly after exhausting all retries.")
 
     # ------------------------------------------------------------------ maker / checker
     @staticmethod
-    def _build_checker_schema(json_schema: Dict[str, Any]) -> Dict[str, Any]:
-        """Wraps a task schema into the checker's verdict schema.
+    def _build_checker_schema(json_schema: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Schema for the immutable Checker verdict (`pass | fail | uncertain` + `probleme`).
 
-        The correction is nullable via `anyOf` rather than a nullable type, because that
-        is the form Vertex accepts for a composed sub-schema.
+        The Checker never rewrites Maker output: there is no `korrigierte_antwort` field.
         """
-        task_schema = json.loads(json.dumps(json_schema))
-        task_schema.pop("$schema", None)
+        _ = json_schema
         return {
             "type": "object",
             "properties": {
-                "freigabe": {
-                    "type": "boolean",
-                    "description": "true, wenn die Antwort fachlich korrekt und belegt ist.",
+                "verdict": {
+                    "type": "string",
+                    "enum": ["pass", "fail", "uncertain"],
+                    "description": (
+                        "'pass' wenn die Antwort fachlich korrekt und belegt ist, "
+                        "'fail' bei konkretem Mangel, 'uncertain' wenn ohne Vor-Ort-Nachweis nicht entscheidbar."
+                    ),
                 },
                 "probleme": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Konkrete Maengel der Antwort; leer, wenn freigegeben.",
-                },
-                "korrigierte_antwort": {
-                    "anyOf": [task_schema, {"type": "null"}],
-                    "description": (
-                        "Bei freigabe=false die vollstaendig korrigierte Antwort im Schema "
-                        "der Aufgabe, sonst null."
-                    ),
+                    "description": "Konkrete Maengel oder offene Pruefpunkte; leer bei verdict='pass'.",
                 },
             },
-            "required": ["freigabe", "probleme"],
+            "required": ["verdict", "probleme"],
         }
 
     def _record_checker_verdict(
-        self, request_context_log: str, freigabe: Optional[bool], probleme: List[str], correction_taken: bool
+        self,
+        request_context_log: str,
+        verdict: Optional[str],
+        probleme: List[str],
+        *,
+        maker_attempts: int = 1,
+        needs_human_review: bool = False,
+        maker_history: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
-        """Appends one checker verdict to the in-memory protocol.
-
-        The owning stage is stamped here, not when the log is persisted: stages run
-        concurrently, so by persist time the list holds other stages' verdicts too.
-        """
+        """Append one immutable Maker-Checker trail entry to `self.checker_log`."""
+        judge = self._model_for_role("judge")
         self.checker_log.append({
             "stage": current_stage.get(),
             "task": request_context_log,
-            "checker_model": self.model,
-            "checker_thinking_level": self._resolve_thinking_level(CHECKER_THINKING_LEVEL),
-            "freigabe": freigabe,
+            "checker_model": judge,
+            "checker_thinking_level": self._resolve_thinking_level(CHECKER_THINKING_LEVEL, model=judge),
+            "verdict": verdict,
+            "freigabe": True if verdict == "pass" else (False if verdict == "fail" else None),
             "probleme": probleme,
-            "korrektur_uebernommen": correction_taken,
+            "maker_attempts": maker_attempts,
+            "needs_human_review": needs_human_review,
+            "korrektur_uebernommen": False,
+            "maker_history": list(maker_history or []),
         })
 
     async def generate_checked_json_response(
@@ -516,88 +596,128 @@ class AiClient:
         request_context_log: str = "Generic AI Request",
         max_retries: int = None,
         thinking_level: Optional[str] = None,
+        role: str = "worker",
     ) -> Dict[str, Any]:
+        """Maker-Checker pass with immutable Maker output, graded verdicts, and capped Maker retries.
+
+        - Maker runs on `role` (default 'worker' -> Hydrogen) at `thinking_level` ('medium').
+        - Checker runs on 'judge' (Neon) at `CHECKER_THINKING_LEVEL` ('high') and returns
+          `verdict` in `{'pass', 'fail', 'uncertain'}` + `probleme` — it NEVER rewrites Maker output.
+        - On `'fail'`, the Maker is re-asked at most `MAX_CHECKER_ROUNDS` (2) times with the
+          Checker's objections appended; every Maker draft is preserved in `checker_log`.
+        - On `'uncertain'` or if retries are exhausted without `'pass'`, `needs_human_review=True`
+          is recorded alongside the final Maker output.
         """
-        Generates an answer and has a second, independent call verify it (maker/checker).
-        `thinking_level` applies to the maker only (default THINKING_LEVEL); the checker always
-        runs at CHECKER_THINKING_LEVEL.
+        maker_history: List[Dict[str, Any]] = []
+        current_prompt = prompt
 
-        The checker sees the same source documents and the maker's answer, and returns a
-        verdict plus an optional correction. Only answers that end up in the report or
-        produce findings are worth this second pass; bulk extraction is not. Same model in
-        two roles: the maker at THINKING_LEVEL, the checker at CHECKER_THINKING_LEVEL (high).
-
-        Fails open: if the checker call itself fails, the maker's answer is returned with
-        a warning. An unverified chapter is worse than an empty one only in theory — in
-        practice an empty chapter breaks the report assembly.
-        """
-        answer = await self.generate_json_response(
-            prompt, json_schema, gcs_uris, request_context_log, max_retries=max_retries,
-            thinking_level=thinking_level,
-        )
-        if not self.checker_enabled:
-            return answer
-
-        checker_prompt = (
-            self.checker_prompt_template
-            # replace() not format(): both the task prompt and the answer contain JSON
-            # braces, which format() would try to interpret.
-            .replace("{original_prompt}", prompt)
-            .replace("{antwort_json}", json.dumps(answer, indent=2, ensure_ascii=False))
-        )
-
-        try:
-            verdict = await self.generate_json_response(
-                prompt=checker_prompt,
-                json_schema=self._build_checker_schema(json_schema),
-                gcs_uris=gcs_uris,
-                request_context_log=f"Checker[{request_context_log}]",
-                thinking_level=CHECKER_THINKING_LEVEL,
-                max_retries=2,
+        for round_idx in range(MAX_CHECKER_ROUNDS + 1):
+            label = request_context_log if round_idx == 0 else f"{request_context_log} (maker-retry-{round_idx})"
+            answer = await self.generate_json_response(
+                current_prompt,
+                json_schema,
+                gcs_uris,
+                request_context_log=label,
+                max_retries=max_retries,
+                thinking_level=thinking_level,
+                role=role,
             )
-        except Exception as e:  # noqa: BLE001 — fail open, but never silently
+            if not self.checker_enabled:
+                return answer
+
+            maker_history.append(json.loads(json.dumps(answer, ensure_ascii=False)))
+            checker_prompt = (
+                self.checker_prompt_template
+                .replace("{original_prompt}", prompt)
+                .replace("{antwort_json}", json.dumps(answer, indent=2, ensure_ascii=False))
+            )
+
+            try:
+                verdict_obj = await self.generate_json_response(
+                    prompt=checker_prompt,
+                    json_schema=self._build_checker_schema(json_schema),
+                    gcs_uris=gcs_uris,
+                    request_context_log=f"Checker[{label}]",
+                    thinking_level=CHECKER_THINKING_LEVEL,
+                    max_retries=2,
+                    role="judge",
+                )
+            except Exception as e:  # noqa: BLE001 — fail open, flagged for human review
+                logging.warning(
+                    f"[{request_context_log}] Checker call failed ({type(e).__name__}: {e}). "
+                    "Flagging Maker output for human review."
+                )
+                self._record_checker_verdict(
+                    request_context_log,
+                    None,
+                    [f"Checker-Aufruf fehlgeschlagen: {e}"],
+                    maker_attempts=round_idx + 1,
+                    needs_human_review=True,
+                    maker_history=maker_history,
+                )
+                return answer
+
+            raw_verdict = verdict_obj.get("verdict")
+            if raw_verdict not in ("pass", "fail", "uncertain"):
+                raw_verdict = "pass" if verdict_obj.get("freigabe") is True else "fail"
+            problems = [str(p) for p in (verdict_obj.get("probleme") or [])]
+
+            if raw_verdict == "pass":
+                logging.info(f"[{request_context_log}] Checker approved Maker output (attempt {round_idx + 1}).")
+                self._record_checker_verdict(
+                    request_context_log,
+                    "pass",
+                    problems,
+                    maker_attempts=round_idx + 1,
+                    needs_human_review=False,
+                    maker_history=maker_history,
+                )
+                return answer
+
+            if raw_verdict == "uncertain":
+                logging.info(
+                    f"[{request_context_log}] Checker marked answer 'uncertain' ({problems}); "
+                    "preserving Maker output and flagging for human review."
+                )
+                self._record_checker_verdict(
+                    request_context_log,
+                    "uncertain",
+                    problems,
+                    maker_attempts=round_idx + 1,
+                    needs_human_review=True,
+                    maker_history=maker_history,
+                )
+                return answer
+
+            # raw_verdict == "fail"
+            if round_idx < MAX_CHECKER_ROUNDS:
+                bullet_list = "\n".join(f"- {p}" for p in problems) or "- Unbelegte oder inkonsistente Aussage."
+                logging.warning(
+                    f"[{request_context_log}] Checker rejected Maker attempt {round_idx + 1}: {problems}. "
+                    f"Triggering Maker retry {round_idx + 1}/{MAX_CHECKER_ROUNDS}."
+                )
+                current_prompt = (
+                    f"{prompt}\n\n"
+                    f"**Prüfhinweise aus dem Vier-Augen-Check zu deinem vorherigen Entwurf (bitte beheben):**\n"
+                    f"{bullet_list}"
+                )
+                continue
+
             logging.warning(
-                f"[{request_context_log}] Checker call failed ({type(e).__name__}: {e}). "
-                "Keeping the unverified answer."
+                f"[{request_context_log}] Checker still rejected after {MAX_CHECKER_ROUNDS} Maker retries: "
+                f"{problems}. Flagging item for human review."
             )
             self._record_checker_verdict(
-                request_context_log, None, [f"Checker-Aufruf fehlgeschlagen: {e}"], False
+                request_context_log,
+                "fail",
+                problems,
+                maker_attempts=round_idx + 1,
+                needs_human_review=True,
+                maker_history=maker_history,
             )
             return answer
 
-        problems = [str(p) for p in (verdict.get("probleme") or [])]
-        if verdict.get("freigabe"):
-            logging.info(f"[{request_context_log}] Checker approved the answer.")
-            self._record_checker_verdict(request_context_log, True, problems, False)
-            return answer
-
-        correction = verdict.get("korrigierte_antwort")
-        if not isinstance(correction, dict):
-            logging.warning(
-                f"[{request_context_log}] Checker rejected the answer but supplied no correction: "
-                f"{problems}. Keeping the original answer."
-            )
-            self._record_checker_verdict(request_context_log, False, problems, False)
-            return answer
-
-        try:
-            validate(instance=correction, schema=json_schema)
-        except ValidationError as e:
-            clean_msg = e.message.split('\n')[0]
-            logging.warning(
-                f"[{request_context_log}] Checker correction does not match the task schema "
-                f"({clean_msg}). Keeping the original answer."
-            )
-            self._record_checker_verdict(
-                request_context_log, False, problems + [f"Korrektur schema-invalide: {clean_msg}"], False
-            )
-            return answer
-
-        logging.warning(
-            f"[{request_context_log}] Checker corrected the answer: {problems}"
-        )
-        self._record_checker_verdict(request_context_log, False, problems, True)
-        return correction
+        raise RuntimeError("Unreachable checker loop termination.")
 
     # ------------------------------------------------------------------ batch tier
     def _batch_job_key(self, json_schema: Dict[str, Any], thinking_level: Optional[str], items: Dict[str, str]) -> str:

@@ -54,7 +54,8 @@ export TEST="true"
 export MAX_CONCURRENT_AI_REQUESTS=5 # New: Tunable concurrency limit
 
 # --- AI behaviour (all optional; the defaults in src/constants.py apply if unset) ---
-# export GEMINI_MODEL="gemini-4-argon"     # the one model; rollback lever, not a menu
+# export GEMINI_MODEL="gemini-4-hydrogen"   # worker model (extraction, Maker pass)
+# export GEMINI_JUDGE_MODEL="gemini-4-neon" # judge model (Checker pass, Finalizer)
 # export THINKING_LEVEL="medium"           # low | medium | high (document reasoning, the maker)
 # export CHUNK_THINKING_LEVEL="low"        # bulk extraction in the AI refiner
 # export CHECKER_THINKING_LEVEL="high"     # second opinion in the maker/checker pass

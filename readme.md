@@ -87,6 +87,10 @@ and calls Vertex AI + Document AI, so you need credentials and a bucket.
     python -m src.main --generate-report                    # assemble + JSON-Schema-validate report
     python -m src.main --finalize-report                    # duplicates, final numbers, chapter references (newest report_*.json)
     python -m src.main --finalize-report --propose-ag-split # the same, but splits of collective AGs are only proposed in the log
+    python -m src.main --finalize-report --proofread-notes preview  # preview token-safe proofreading over 5.5.2/5.6.2 notes
+    python -m src.main --validate-report report_final.json  # pre-submission BSI gatekeeper check (offline capable)
+    python -m src.main --export-docx report_final.json --redline-against prev.docx  # deterministic BSI V3.0 DOCX + OpenXML redline
+    python -m src.main --version                            # print build version
     # or the whole pipeline:  python -m src.main --run-all-stages --force
     ```
 
@@ -121,35 +125,34 @@ regenerated JSON. `tests/test_catalog_invariants.py` re-checks the committed fil
 Requirements from Bausteine the institution defined itself are not part of the official
 Kompendium; they resolve to level `unbekannt` and are handled by a dedicated prompt rule.
 
-### AI configuration: model, thinking levels, output budget, batch tier
-AI behaviour is environment-driven (defaults in `src/constants.py`). One model serves every
-task: `gemini-4-argon` on the Gemini Enterprise Agent Platform (formerly Vertex AI), GA on the
-global endpoint since 2026-10-13, SDK `google-genai>=2.30.1,<3`. Cost and quality are set per
-call by the **thinking level** (`low`/`medium`/`high`) and the **output budget**, never by a
-second model: the bulk extraction runs the same model at `low`, the checker at `high`.
+### AI configuration: two-role Gemini 4 models, thinking levels, output budget, batch tier
+AI behaviour is environment-driven (defaults in `src/constants.py`), running two Gemini 4 models
+on the Gemini Enterprise Agent Platform (`google-genai>=2.34.0,<4`), one role each:
+`gemini-4-hydrogen` (worker: extraction, classification, Maker pass, proofreading) and
+`gemini-4-neon` (judge: Checker pass and `ReportFinalizer` duplicate/AG-split judgment).
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `GEMINI_MODEL` | `gemini-4-argon` | The one model for every call; a rollback lever, not a model menu |
-| `THINKING_LEVEL` | `medium` | Thinking level for every call that reasons over customer documents (the maker). Legacy values `minimal`/`off` are mapped to `low`, `max` to `high`; Argon returns 400 for them |
-| `CHUNK_THINKING_LEVEL` | `low` | Thinking level of the bulk extraction in the AI refiner; a failed chunk is retried at `THINKING_LEVEL` |
-| `CHECKER_THINKING_LEVEL` | `high` | Thinking level of the second opinion in the maker/checker pass |
-| `EXTRACTION_THINKING_LEVEL` | `medium` | Thinking level of the calls that only classify or extract: filename classification, ground-truth extraction from A.1/A.3, scan of the previous report. Google places classification and extraction at `low` for `gemini-4-argon`; the default keeps the maker's level because the ground-truth map carries every later stage and because the implicit cache serves only calls at the same thinking level, so the extraction warms the prefix the Chapter-3 calls reuse |
-| `MAX_OUTPUT_TOKENS` | `65536` | Budget per call for thinking **and** answer. Below `32768` the client refuses to start (the model would think the budget away and return truncated JSON); above `65536` the SDK continues the answer in 64K hops (long decode, up to 20 min per hop) |
-| `ENABLE_MAKER_CHECKER` | `true` | Second-opinion pass over report-relevant answers |
+| `AUDIT_TYPE` | *(required)* | `Erst-Zertifizierung`, `Re-Zertifizierung`, `1. Überwachungsaudit`, or `2. Überwachungsaudit` (legacy `Zertifizierungsaudit` maps to `Erst-Zertifizierung` with a warning) |
+| `GEMINI_MODEL` | `gemini-4-hydrogen` | Worker model for extraction, classification, Maker calls and proofreading |
+| `GEMINI_JUDGE_MODEL` | `gemini-4-neon` | Judge model for the Checker pass and `ReportFinalizer` |
+| `GEMINI_LOCATION` | `global` | Agent Platform multi-region (`global`, `eu`, or `us`; `eu` routes via `https://aiplatform.eu.rep.googleapis.com`) |
+| `GEMINI_API_ENDPOINT` | *(empty)* | Optional explicit regional endpoint override |
+| `THINKING_LEVEL` | `medium` | Thinking level (`low`/`medium`/`high`/`xhigh`) for Maker document reasoning |
+| `CHUNK_THINKING_LEVEL` | `low` | Thinking level of the bulk extraction in the AI refiner |
+| `CHECKER_THINKING_LEVEL` | `high` | Thinking level of the judge in the Maker-Checker pass |
+| `EXTRACTION_THINKING_LEVEL` | `medium` | Thinking level of ground-truth extraction on `GEMINI_MODEL` (kept at `medium` so its prefix warms Chapter-3 Maker calls) |
+| `MAX_OUTPUT_TOKENS` | `65536` | Budget per call for thinking **and** answer (`>= 32768`; `> 65536` uses automatic 64K long-decode continuation on `v1beta1`) |
+| `ENABLE_MAKER_CHECKER` | `true` | Second-opinion pass on `GEMINI_JUDGE_MODEL` (`pass \| fail \| uncertain`, max 2 Maker retries; Maker output is never overwritten by the Checker) |
 | `ENABLE_BATCH` | `true` | Send the refiner's chunk requests as one batch job |
 | `BATCH_DEADLINE_S` | `300` | Seconds a batch job may take before it is cancelled and the rest runs as standard calls |
 | `BATCH_MIN_ITEMS` | `5` | Below this many open chunks the refiner skips the batch tier |
 
-**Caching is implicit.** `gemini-4-argon` has no explicit context cache; instead a request whose
-prefix repeats a recent request's prefix of at least 6,144 tokens is billed at about 5 % for that
-part, for 15–20 minutes, with no API call. The client therefore sends the persona and the source
-documents first and the varying prompt last, so the maker and its checker, and the Chapter-3
-subchapters that read the same documents, share the discount. Every call logs its input, cached,
-thinking and output tokens and its finish reason. The hit is best effort and, as two production runs
-showed, only served to a later call at the **same thinking level**: the checker at `high` never reuses
-the maker's prefix, parallel calls fired in the same second do not seed each other, and an extraction
-at `low` leaves nothing warm for the Chapter-3 calls at `medium`.
+**Caching is implicit and engineered.** Gemini 4 discounts a repeated byte-identical request prefix
+of at least 4,096 tokens on the same model by 95 % with no explicit cache API call. `AiClient` keeps
+`system_instruction` 100 % static (no volatile date/timestamp), places document parts ahead of the
+varying prompt, warms shared document prefixes before fanning out (`run_pool`), and logs per-model
+cache hit rates and estimated USD costs via `usage_report()`.
 
 **Batch tier.** The Grundschutz-Check refiner sends all open chunks as one batch job under
 `output/temp/batch/<job-key>/` at half the standard price. After `BATCH_DEADLINE_S` the job is
@@ -160,15 +163,15 @@ paid twice. Per-Zielobjekt results are still cached under `output/intermediate/g
 **Answer validation.** Every reply, from the standard path or the batch tier, is validated
 against the JSON schema sent with the request; a mismatch or a truncated answer (`MAX_TOKENS`,
 or a `CONTINUATION` the SDK did not follow) is retried like any other failure instead of
-reaching the report. No sampling parameters are sent: Argon ignores `temperature`/`top_p`/`top_k`
+reaching the report. No sampling parameters are sent: Gemini 4 ignores `temperature`/`top_p`/`top_k`
 and rejects the rest, so determinism lives in the prompt and the schema.
 
-With the maker/checker enabled, every answer that reaches the report or produces a finding is
-re-judged by a second, independent call against the same source documents: it checks evidence,
-AG/AS/E categorisation and completeness, and may replace the answer with a corrected one. Every
-verdict is written to `output/intermediate/checker_log.json` as the QS trail of the audit —
-review it alongside the report. This roughly doubles the AI calls on those stages; set
-`ENABLE_MAKER_CHECKER=false` to fall back to a single pass.
+With Maker-Checker enabled, every answer that reaches the report or produces a finding is judged by
+`GEMINI_JUDGE_MODEL` (`gemini-4-neon` at `high`) against the same source documents. The Checker
+returns a graded verdict (`pass | fail | uncertain`) plus concrete `probleme` and **never rewrites**
+the Maker's output: on `fail`, the Maker is re-asked (at most 2 retries) with the objections while
+all Maker drafts stay recorded in `output/intermediate/checker_log.json`; on `uncertain` or
+exhausted retries, `needs_human_review=True` flags the item for the auditor.
 
 **Prompts.** All prompts live in `assets/json/prompt_config.json`. The system instruction is
 role-neutral and German: BSI context, the rule that only the attached documents and the task data

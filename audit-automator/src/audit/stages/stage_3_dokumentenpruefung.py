@@ -415,6 +415,9 @@ class Chapter3Runner:
             prompt_format_args["stichproben_json"] = json.dumps(rows, indent=2, ensure_ascii=False)
 
         prompt = task["prompt"].format(**prompt_format_args)
+        if key == "aktualitaetDerReferenzdokumente":
+            ref_date = getattr(self.ai_client, "reference_date", None) or datetime.now().strftime("%Y-%m-%d")
+            prompt = f"{prompt}\n\nAudit-Referenzdatum für die Aktualitätsprüfung: {ref_date}."
         uris = self.rag_client.get_gcs_uris_for_categories(task.get("source_categories"))
         
         if not uris and task.get("source_categories") is not None:
@@ -518,17 +521,37 @@ class Chapter3Runner:
         ai_tasks = [t for t in ai_tasks if t["key"] not in self.DEPENDENT_SECTIONS]
         summary_tasks = [t for t in self.execution_plan if t and t.get("type") == "summary"]
 
-        # The 3.6.1 block and the ~22 AI subchapters are independent, so they run in the
-        # same gather instead of the 3.6.1 block gating the rest of the stage.
-        coroutines = []
+        # Warm-then-fan-out per shared document-URI prefix: tasks that read the same document set
+        # (e.g. eight Chapter-3.3 subchapters on A.1 Strukturanalyse) run one warmup call per
+        # multi-task prefix first so the server-side implicit cache exists before the pool opens.
+        warmup_coroutines = []
+        fanout_coroutines = []
         for task in custom_tasks:
             if task['key'] == 'detailsZumItGrundschutzCheck':
                 logging.info(f"--- Queuing custom logic task: {task['key']} ---")
-                coroutines.append(self._process_details_zum_it_grundschutz_check())
-        coroutines.extend(self._process_ai_subchapter(task) for task in ai_tasks)
+                fanout_coroutines.append(self._process_details_zum_it_grundschutz_check())
 
-        if coroutines:
-            results = await gather_resilient(*coroutines, context="Chapter-3: subchapters")
+        by_uri_prefix: Dict[tuple, List[Dict[str, Any]]] = {}
+        for task in ai_tasks:
+            uri_key = tuple(self.rag_client.get_gcs_uris_for_categories(task.get("source_categories")) or ())
+            by_uri_prefix.setdefault(uri_key, []).append(task)
+
+        for uri_key, grouped in by_uri_prefix.items():
+            if uri_key and len(grouped) > 1:
+                warmup_coroutines.append(self._process_ai_subchapter(grouped[0]))
+                fanout_coroutines.extend(self._process_ai_subchapter(t) for t in grouped[1:])
+            else:
+                fanout_coroutines.extend(self._process_ai_subchapter(t) for t in grouped)
+
+        if warmup_coroutines:
+            logging.info(f"Chapter-3: warming {len(warmup_coroutines)} shared document prefix(es) before fan-out...")
+            warm_results = await gather_resilient(*warmup_coroutines, context="Chapter-3: prefix warmup")
+            processed_results.extend(warm_results)
+            for res in warm_results:
+                aggregated_results.update(res)
+
+        if fanout_coroutines:
+            results = await gather_resilient(*fanout_coroutines, context="Chapter-3: subchapters")
             processed_results.extend(results)
             for res in results:
                 aggregated_results.update(res)

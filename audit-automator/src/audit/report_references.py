@@ -60,11 +60,20 @@ _CLOSED_BY_STATUS_RE = re.compile(r"^\s*Geschlossen, siehe ((?:(?:AG|AS|E)-\d+(?
 _FACTUAL_QUESTION_SNIPPETS = (
     "mehr als drei schutzbedarfskategorien",
     "gibt es benutzerdefinierte bausteine",
+    "wurden benutzerdefinierte bausteine erstellt",
     "gab es im vorhergehenden audit",
     "liegen änderungen am informationsverbund vor",
     "erfordern die änderungen am informationsverbund eine rezertifizierung",
     "wurde ein voraudit durchgeführt",
     "zielobjekte mit einem schutzbedarf 'hoch' oder 'sehr hoch'",
+    'zielobjekte mit einem schutzbedarf "hoch" oder "sehr hoch"',
+    "zielobjekte mit einem schutzbedarf „hoch“ oder „sehr hoch“",
+    "bewertung des isms mit hilfe eines reifegradmodells",
+)
+
+# Compliance questions with inverted polarity ('Nein' = compliant, 'Ja' = deviation).
+_INVERTED_COMPLIANCE_SNIPPETS = (
+    "sicherheit des informationsverbundes beeinträchtigt",
 )
 
 
@@ -256,18 +265,34 @@ def is_compliance_question(item: Dict[str, Any]) -> bool:
     return not any(snippet in q_text for snippet in _FACTUAL_QUESTION_SNIPPETS)
 
 
+def is_inverted_compliance_question(item: Dict[str, Any]) -> bool:
+    """True when 'Nein' (False) is the compliant answer and 'Ja' (True) states an impairment."""
+    if not isinstance(item, dict) or item.get("type") != "question":
+        return False
+    q_text = str(item.get("questionText") or "").strip().lower()
+    return any(snippet in q_text for snippet in _INVERTED_COMPLIANCE_SNIPPETS)
+
+
+def compliance_answer_passed(item: Dict[str, Any]) -> Optional[bool]:
+    """Normalized compliance outcome of a question: True = met, False = violated, None = open."""
+    answer = item.get("answer")
+    if answer is None or not isinstance(answer, bool):
+        return None
+    return (not answer) if is_inverted_compliance_question(item) else answer
+
+
 def fallback_assessment(content: list) -> str:
     """Evidence-bounded fallback assessment derived only from compliance questions."""
     questions = [item for item in (content or []) if is_compliance_question(item)]
-    answers = [item.get("answer") for item in questions]
-    positive = sum(answer is True for answer in answers)
-    negative = sum(answer is False for answer in answers)
+    outcomes = [compliance_answer_passed(item) for item in questions]
+    positive = sum(outcome is True for outcome in outcomes)
+    negative = sum(outcome is False for outcome in outcomes)
     parts: List[str] = []
     if positive:
-        parts.append(f"{positive} von {len(answers)} Prüfkriterien sind anhand der vorliegenden Nachweise bestätigt.")
-    elif answers and negative == len(answers):
+        parts.append(f"{positive} von {len(outcomes)} Prüfkriterien sind anhand der vorliegenden Nachweise bestätigt.")
+    elif outcomes and negative == len(outcomes):
         parts.append("Die geprüften Kriterien sind anhand der vorliegenden Nachweise nicht erfüllt.")
-    if not answers or any(answer is None for answer in answers):
+    if not outcomes or any(outcome is None for outcome in outcomes):
         parts.append("Für eine vollständige Bewertung reichen die vorliegenden Nachweise nicht aus.")
     return " ".join(parts)
 

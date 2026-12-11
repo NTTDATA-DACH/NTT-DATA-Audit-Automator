@@ -36,7 +36,8 @@ class _FakeGcs:
 
 
 class _FakeAi:
-    model = "gemini-4-argon"
+    model = "gemini-4-hydrogen"
+    judge_model = "gemini-4-neon"
 
     def __init__(self, response):
         self.response = response
@@ -44,7 +45,7 @@ class _FakeAi:
         self.checker_log = []
         self.last_prompt = None
 
-    def _resolve_thinking_level(self, level=None):
+    def _resolve_thinking_level(self, level=None, model=None):
         return "medium"
 
     async def generate_checked_json_response(self, prompt, json_schema, gcs_uris=None, request_context_log="", **kw):

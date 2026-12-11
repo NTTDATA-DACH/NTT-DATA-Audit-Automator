@@ -252,14 +252,17 @@ marimo/_static/
 marimo/_lsp/
 __marimo__/
 
-# Generated test fixtures (scripts/make_mock_docs.py)
+# Generated test fixtures (scripts/make_mock_docs.py) and local dev scratch folders
 mock_documents/
+TEMP_FROM_DEV/
 
 # Customer sample documents dropped into the repo for parser work (e.g. Mappe1.xlsx).
 # Never commit customer data: office files and PDFs are ignored wholesale; test fixtures
-# are generated in memory or under mock_documents/.
+# are generated in memory or under mock_documents/. The official sanitized blank BSI V3.0
+# audit report template is the sole exception.
 *.xlsx
 *.xlsm
 *.xls
 *.docx
+!audit-automator/assets/templates/Muster_Auditbericht_Kompendium_V3.0.docx
 *.pdf

@@ -14,28 +14,54 @@ def _env_int(name: str, default: int) -> int:
     return int(value) if value.isdigit() else default
 
 
-# One model for every task: gemini-4-argon on the Gemini Enterprise Agent Platform (formerly
-# Vertex AI), GA on the global endpoint since 2026-10-13. Cost and quality are set per call by
-# the thinking level and the output budget, never by a second model: there is no "flash" bulk
-# model and no "pro" checker model any more. The env var is the rollback lever if the id is
-# unavailable in a project, not a model menu.
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-argon")
+# Visible build identifier surfaced on `--version`, in Chapter 1.10 and in `report_editor.html`.
+BUILD_VERSION = "2026.12-rc1"
 
-# Reasoning depth per call: low | medium | high (the API default is medium). THINKING_LEVEL
-# applies to every call that reasons over customer documents, CHUNK_THINKING_LEVEL to the bulk
-# extraction in the AI refiner, CHECKER_THINKING_LEVEL to the second opinion of the maker/checker
-# pass. Legacy values "minimal"/"off" become "low" and "max" becomes "high" in AiClient; Argon
-# returns 400 for them, and for thinking_budget.
+# Official BSI audit types (distinguishing initial certification from re-certification).
+AUDIT_TYPE_ERST = "Erst-Zertifizierung"
+AUDIT_TYPE_RE = "Re-Zertifizierung"
+AUDIT_TYPE_1_UEA = "1. Überwachungsaudit"
+AUDIT_TYPE_2_UEA = "2. Überwachungsaudit"
+
+VALID_AUDIT_TYPES = (
+    AUDIT_TYPE_ERST,
+    AUDIT_TYPE_RE,
+    AUDIT_TYPE_1_UEA,
+    AUDIT_TYPE_2_UEA,
+)
+CERTIFICATION_AUDIT_TYPES = frozenset({
+    AUDIT_TYPE_ERST,
+    AUDIT_TYPE_RE,
+    "Zertifizierungsaudit",
+    "Erstzertifizierungsaudit",
+    "Rezertifizierungsaudit",
+})
+AUDIT_TYPE_ALIASES = {
+    "Erstzertifizierungsaudit": AUDIT_TYPE_ERST,
+    "Rezertifizierungsaudit": AUDIT_TYPE_RE,
+}
+
+# BSI upper guideline for Chapter 1.4 Kurzbeschreibung (scope summary).
+SCOPE_MAX_CHARS = 800
+
+# Two Gemini 4 models on the Gemini Enterprise Agent Platform, one role each:
+#   - GEMINI_MODEL ('gemini-4-hydrogen', $1.50/$7.50 per 1M): worker for extraction,
+#     classification, the Maker pass, and proofreading.
+#   - GEMINI_JUDGE_MODEL ('gemini-4-neon', $3.00/$15.00 per 1M): judge for the Checker pass
+#     and ReportFinalizer duplicate/AG-split decisions.
+# Location is 'global' | 'eu' | 'us' (never a single region); 'eu' routes via the EU endpoint.
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
+GEMINI_JUDGE_MODEL = os.getenv("GEMINI_JUDGE_MODEL", "gemini-4-neon")
+GEMINI_LOCATION = os.getenv("GEMINI_LOCATION", "global").strip().lower() or "global"
+GEMINI_API_ENDPOINT = os.getenv("GEMINI_API_ENDPOINT", "").strip()
+
+# Reasoning depth per call: low | medium | high | xhigh (Hydrogen and Neon default to 'high'
+# on the server, so AiClient explicitly sends thinking_level on every single request).
 THINKING_LEVEL = os.getenv("THINKING_LEVEL", "medium")
 CHUNK_THINKING_LEVEL = os.getenv("CHUNK_THINKING_LEVEL", "low")
 CHECKER_THINKING_LEVEL = os.getenv("CHECKER_THINKING_LEVEL", "high")
-# Calls that only classify or extract (filename classification, ground-truth extraction, the
-# scan of the previous report). Google places classification and extraction at "low" for
-# gemini-4-argon, but the default stays at the maker's level: the ground-truth map is the
-# foundation of every later stage, and the implicit cache only serves a later call at the same
-# thinking level (two real runs: every same-level maker on the same documents hit the cache,
-# every checker at "high" missed), so an extraction at "low" would leave the Chapter-3 calls on
-# the same documents without a warm prefix.
+# Ground-truth extraction stays at 'medium' on Hydrogen so its A.1/A.3 prefix warms the cache
+# for Chapter-3 Maker calls on the exact same model and thinking level.
 EXTRACTION_THINKING_LEVEL = os.getenv("EXTRACTION_THINKING_LEVEL", "medium")
 
 # Output budget per call: max_output_tokens counts thinking AND answer tokens. 65,536 is the API
@@ -49,10 +75,10 @@ MAX_OUTPUT_TOKENS = _env_int("MAX_OUTPUT_TOKENS", 65536)
 # Roughly doubles the calls on those stages — set to "false" to fall back to single-pass.
 ENABLE_MAKER_CHECKER = _env_bool("ENABLE_MAKER_CHECKER", True)
 
-# Caching is implicit on gemini-4-argon: a request whose prefix (system instruction, then the
-# attached documents) repeats a recent request's prefix of at least 6,144 tokens is billed at
-# about 5 % for that part, for 15-20 minutes, with no API call. AiClient orders every request
-# that way; there is no cache to create, configure or expire.
+# Implicit caching on Gemini 4: a request whose prefix (static system_instruction, then the
+# attached documents) repeats a recent request's prefix of >= 4,096 tokens on the same model
+# is billed at 5 % for that part, with no explicit cache API call. AiClient keeps the system
+# prompt 100 % static (no date/timestamp) and warms each prefix before fanning out.
 
 # Batch tier: the AI refiner sends its chunk requests as one Vertex batch job (half price).
 # A job that is not done after BATCH_DEADLINE_S is cancelled; what it delivered is kept and the

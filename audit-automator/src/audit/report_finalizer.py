@@ -50,9 +50,11 @@ from src.audit.report_references import (
     PREVIOUS_SOURCE_PREFIX,
     canonical_id,
     centralize_findings,
+    compliance_answer_passed,
     extract_prose_reference_ids,
     fallback_assessment,
     is_compliance_question,
+    is_inverted_compliance_question,
     is_previous_row,
     is_reference_prose_item,
     iter_prose_references,
@@ -60,6 +62,11 @@ from src.audit.report_references import (
     remap_prose_reference_ids,
     update_reference_text,
     validate_report_references,
+)
+from src.audit.report_validator import (
+    enrich_on_site_consistency,
+    proofread_onsite_notes,
+    validate_bsi_report,
 )
 from src.clients.ai_client import AiClient, current_stage
 from src.clients.gcs_client import GcsClient
@@ -344,13 +351,15 @@ class ReportFinalizer:
     """Deduplicates, numbers and cross-references the findings of an assembled report."""
 
     def __init__(self, config: AppConfig, gcs_client: GcsClient, ai_client: AiClient,
-                 apply_ag_split: bool = True):
+                 apply_ag_split: bool = True, proofread_notes: Optional[bool] = None):
         self.config = config
         self.gcs_client = gcs_client
         self.ai_client = ai_client
         # False (--propose-ag-split): a split of a collective AG is validated and written to the
         # log as a proposal only; the report keeps the AG.
         self.apply_ag_split = apply_ag_split
+        # None: disabled; False: preview diffs in finalize log only; True: apply token-safe fixes.
+        self.proofread_notes = proofread_notes
         stage_config = load_asset_json(PROMPT_CONFIG_PATH)["stages"][STAGE_NAME]["duplikate"]
         self.prompt_template: str = "\n\n".join(filter(None, (
             stage_config["prompt"], stage_config.get("ag_zusammenfassung", ""),
@@ -411,9 +420,10 @@ class ReportFinalizer:
         prompt = self.prompt_template.replace(
             "{findings_json}", json.dumps(items, ensure_ascii=False, indent=1)
         )
+        judge_model = getattr(self.ai_client, "judge_model", self.ai_client.model)
         key_material = json.dumps(
-            {"prompt": prompt, "schema": self.schema, "model": self.ai_client.model,
-             "thinking": self.ai_client._resolve_thinking_level()},
+            {"prompt": prompt, "schema": self.schema, "model": judge_model,
+             "thinking": self.ai_client._resolve_thinking_level(model=judge_model)},
             sort_keys=True, ensure_ascii=False,
         )
         key = hashlib.sha256(key_material.encode("utf-8")).hexdigest()[:16]
@@ -425,11 +435,12 @@ class ReportFinalizer:
         except NotFound:
             pass
 
-        logging.info(f"Asking the model for duplicate groups over {len(items)} findings...")
+        logging.info(f"Asking judge model '{judge_model}' for duplicate groups over {len(items)} findings...")
         response = await self.ai_client.generate_checked_json_response(
             prompt=prompt,
             json_schema=self.schema,
             request_context_log=f"{STAGE_NAME}: duplikate",
+            role="judge",
         )
         # Raw answer first, so a bug in the code below costs a re-parse and not a second call.
         await self.gcs_client.write_json_async(response, cache_path)
@@ -1109,27 +1120,40 @@ class ReportFinalizer:
                 walk(content, f"bsiAuditReport.{chapter}", chapter)
 
         # Grundsatz 5: a section's Ja/Nein follows the category of its findings. Once every
-        # reference carries its final number, a section with exactly one compliance question
-        # turns to Nein when its recommendations became an AG, and to Ja when its AG was split
-        # into recommendations and no deviation is left. With several questions it is not
-        # clear which one the finding belongs to; those stay with the auditor.
+        # reference carries its final number:
+        #   - When an AG is dissolved into recommendations and NO deviation remains in the
+        #     section, EVERY failed compliance question in that section becomes compliant (even
+        #     when the section has > 1 compliance questions: zero deviations means zero failed
+        #     compliance criteria).
+        #   - When recommendations promote to an AG, a single compliance question turns to its
+        #     failed state; with several questions it is ambiguous which one failed, so those
+        #     stay with the auditor (and `report_validator` flags the mismatch if untouched).
         for node, content, old_fallback, entry, promoted, demoted in regraded_sections:
             compliance = [item for item in content if is_compliance_question(item)]
-            if len(compliance) != 1:
+            if not compliance:
                 continue
             section_refs = [
                 ref for item in content if isinstance(item, dict) and item.get("type") == "finding"
                 for ref in item.get("findingReferences") or []
             ]
             has_deviation = any(not ref.startswith("E-") for ref in section_refs)
-            question = compliance[0]
-            if promoted and has_deviation and question.get("answer") is True:
-                question["answer"], entry["answer"] = False, "Ja -> Nein"
-            elif demoted and not has_deviation and section_refs and question.get("answer") is False:
-                question["answer"], entry["answer"] = True, "Nein -> Ja"
-            else:
-                continue
-            if old_fallback and old_fallback in node["findingText"]:
+            changed_answers = False
+            if promoted and has_deviation and len(compliance) == 1:
+                question = compliance[0]
+                if compliance_answer_passed(question) is True:
+                    question["answer"] = True if is_inverted_compliance_question(question) else False
+                    entry["answer"] = "Ja -> Nein"
+                    changed_answers = True
+            elif demoted and not has_deviation and section_refs:
+                flipped = 0
+                for question in compliance:
+                    if compliance_answer_passed(question) is False:
+                        question["answer"] = False if is_inverted_compliance_question(question) else True
+                        flipped += 1
+                if flipped:
+                    entry["answer"] = "Nein -> Ja" if flipped == 1 else f"{flipped}x Nein -> Ja"
+                    changed_answers = True
+            if changed_answers and old_fallback and old_fallback in node["findingText"]:
                 node["findingText"] = node["findingText"].replace(old_fallback, fallback_assessment(content), 1)
         return references, unmatched, count_notes
 
@@ -1281,10 +1305,27 @@ class ReportFinalizer:
         self._rebuild_tables(report, findings, findings_by_key)
         references, unmatched, count_notes = self._reference_chapters(report, findings, findings_by_key)
         behebung_counts = self._fill_behebung_und_auflagen(report, findings, findings_by_key)
+        on_site_enrichment = enrich_on_site_consistency(report)
+        proofread_summary: Optional[Dict[str, Any]] = None
+        if self.proofread_notes is not None:
+            proofread_summary = await proofread_onsite_notes(
+                report,
+                self.ai_client,
+                apply=bool(self.proofread_notes),
+                gcs_client=self.gcs_client,
+            )
         # A legacy Feststellung without a row keeps its text and is listed in the log; the
         # auditor resolves it in the editor. Everything else has to be consistent.
         centralize_findings(report, strict=False)
         reference_warnings = validate_report_references(report, allow_unresolved=True) + count_notes
+        validation = validate_bsi_report(report, strict=False)
+        if validation.blockers:
+            logging.warning(
+                f"Pre-submission validation found {len(validation.blockers)} blocker(s) and "
+                f"{len(validation.warnings)} warning(s) remaining for on-site completion."
+            )
+        else:
+            logging.info(f"Pre-submission validation passed with 0 blockers ({len(validation.warnings)} warning(s)).")
         splits = [
             {
                 "quelle": f.final_id,
@@ -1377,6 +1418,9 @@ class ReportFinalizer:
             "document_review_ids_ignored": ignored_ids,
             "chapter_references": references,
             "chapter_unmatched": unmatched,
+            "on_site_enrichment": on_site_enrichment,
+            "proofread": proofread_summary,
+            "validation": validation.as_dict(),
             "checker": [e for e in self.ai_client.checker_log if e.get("stage") == STAGE_NAME],
         }
         return report, log
